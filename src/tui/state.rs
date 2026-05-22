@@ -1,15 +1,18 @@
 use std::collections::HashMap;
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
 
 use crossterm::event::KeyCode;
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::ListState;
 
 use crate::diff::{
-    build_file_tree, parse_unified_diff, render_file_lines, selectable_file_indices,
-    FileTreeEntry, ParsedDiff,
+    build_file_tree, highlight_diff_file, parse_unified_diff, render_diff_file,
+    selectable_file_indices, DiffFile, FileTreeEntry, ParsedDiff,
 };
 use crate::glab::GlabClient;
 use crate::mr::{build_detail_content, MergeRequest};
+use crate::terminal_theme::TerminalColorScheme;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusedPane {
@@ -62,11 +65,23 @@ pub struct AppState {
     pub diff_loaded_iid: Option<u64>,
     pub file_tree: Vec<FileTreeEntry>,
     pub file_selected: usize,
+    pub diff_display_lines: Vec<Line<'static>>,
+    pub diff_highlighting: bool,
+    pub loading_tick: usize,
+    pub color_scheme: TerminalColorScheme,
+    highlight_rx: Option<Receiver<Vec<Line<'static>>>>,
+    fetch_rx: Option<Receiver<(u64, Result<ParsedDiff, String>)>>,
+    fetch_pending_iid: Option<u64>,
     fetch_count: usize,
 }
 
 impl AppState {
-    pub fn new(mrs: Vec<MergeRequest>, project_label: String, glab: GlabClient) -> Self {
+    pub fn new(
+        mrs: Vec<MergeRequest>,
+        project_label: String,
+        glab: GlabClient,
+        color_scheme: TerminalColorScheme,
+    ) -> Self {
         let mut mr_list_state = ListState::default();
         mr_list_state.select(Some(0));
 
@@ -90,6 +105,13 @@ impl AppState {
             diff_loaded_iid: None,
             file_tree: Vec::new(),
             file_selected: 0,
+            diff_display_lines: vec![Line::from("Open the Diff tab to load changes.")],
+            diff_highlighting: false,
+            loading_tick: 0,
+            color_scheme,
+            highlight_rx: None,
+            fetch_rx: None,
+            fetch_pending_iid: None,
             fetch_count: 0,
         };
 
@@ -107,10 +129,11 @@ impl AppState {
             GlabClient::new(crate::config::ProjectTarget::GitLabRepo(
                 "gitlab-org/cli".into(),
             )),
+            TerminalColorScheme::Dark,
         );
 
         let patch = include_str!("../../tests/fixtures/mr_diff.patch");
-        let parsed = parse_unified_diff(patch);
+        let parsed = parse_unified_diff(patch).unwrap();
         state.diff_cache.insert(3310, parsed);
         state
     }
@@ -122,7 +145,7 @@ impl AppState {
             if !self.diff_cache.contains_key(&iid) {
                 let patch = include_str!("../../tests/fixtures/mr_diff.patch");
                 self.diff_cache
-                    .insert(iid, parse_unified_diff(patch));
+                    .insert(iid, parse_unified_diff(patch).unwrap());
             }
             if let Some(parsed) = self.diff_cache.get(&iid).cloned() {
                 self.apply_parsed_diff(iid, parsed);
@@ -156,6 +179,34 @@ impl AppState {
         self.file_tree_state.select(None);
         self.diff_loaded_iid = None;
         self.diff_load_state = DiffLoadState::Idle;
+        self.highlight_rx = None;
+        self.fetch_rx = None;
+        self.fetch_pending_iid = None;
+        self.diff_highlighting = false;
+        self.loading_tick = 0;
+        self.diff_display_lines = vec![Line::from("Open the Diff tab to load changes.")];
+    }
+
+    pub fn is_diff_loading(&self) -> bool {
+        matches!(self.diff_load_state, DiffLoadState::Loading) || self.diff_highlighting
+    }
+
+    pub fn loading_display_lines(&self) -> Vec<Line<'static>> {
+        const FRAMES: [&str; 4] = ["⠋", "⠙", "⠹", "⠸"];
+        let frame = FRAMES[self.loading_tick % FRAMES.len()];
+        let message = match &self.diff_load_state {
+            DiffLoadState::Loading => format!("{frame} Fetching diff from GitLab..."),
+            _ if self.diff_highlighting => format!("{frame} Applying syntax highlighting..."),
+            _ => format!("{frame} Loading..."),
+        };
+        vec![
+            Line::from(Span::styled(
+                message,
+                ratatui::style::Style::default().fg(ratatui::style::Color::Cyan),
+            )),
+            Line::from(""),
+            Line::from("Diff lines appear first; colors refine shortly after."),
+        ]
     }
 
     pub fn ensure_diff_loaded(&mut self) {
@@ -167,24 +218,88 @@ impl AppState {
             return;
         }
 
+        if self.fetch_pending_iid == Some(iid) {
+            return;
+        }
+
         if let Some(parsed) = self.diff_cache.get(&iid).cloned() {
             self.apply_parsed_diff(iid, parsed);
             return;
         }
 
-        self.diff_load_state = DiffLoadState::Loading;
+        self.start_diff_fetch(iid);
+    }
+
+    fn start_diff_fetch(&mut self, iid: u64) {
         self.fetch_count += 1;
-        match self.glab.fetch_mr_diff(iid) {
-            Ok(raw) => {
-                let parsed = parse_unified_diff(&raw);
-                self.diff_cache.insert(iid, parsed.clone());
-                self.apply_parsed_diff(iid, parsed);
+        self.fetch_pending_iid = Some(iid);
+        self.diff_load_state = DiffLoadState::Loading;
+        self.diff_loaded_iid = None;
+        self.file_tree.clear();
+        self.file_tree_state.select(None);
+        self.highlight_rx = None;
+        self.diff_highlighting = false;
+        self.loading_tick = 0;
+        self.diff_display_lines = self.loading_display_lines();
+
+        let glab = self.glab.clone();
+        let (tx, rx) = mpsc::channel();
+        self.fetch_rx = Some(rx);
+
+        thread::spawn(move || {
+            let result = glab
+                .fetch_mr_diff(iid)
+                .map_err(|error| error.to_string())
+                .and_then(|raw| {
+                    parse_unified_diff(&raw).map_err(|error| error.to_string())
+                });
+            let _ = tx.send((iid, result));
+        });
+    }
+
+    pub fn poll_diff_fetch(&mut self) {
+        if matches!(self.diff_load_state, DiffLoadState::Loading) {
+            self.loading_tick = self.loading_tick.wrapping_add(1);
+            self.diff_display_lines = self.loading_display_lines();
+        }
+
+        let Some(rx) = self.fetch_rx.as_ref() else {
+            return;
+        };
+
+        match rx.try_recv() {
+            Ok((iid, result)) => {
+                self.fetch_rx = None;
+                self.fetch_pending_iid = None;
+
+                if self.selected_mr_iid() != Some(iid) {
+                    return;
+                }
+
+                match result {
+                    Ok(parsed) => {
+                        self.diff_cache.insert(iid, parsed.clone());
+                        self.apply_parsed_diff(iid, parsed);
+                    }
+                    Err(error) => {
+                        self.diff_load_state = DiffLoadState::Error(error.clone());
+                        self.diff_loaded_iid = None;
+                        self.file_tree.clear();
+                        self.diff_display_lines = vec![Line::from(error)];
+                    }
+                }
             }
-            Err(error) => {
-                self.diff_load_state = DiffLoadState::Error(error.to_string());
-                self.diff_loaded_iid = None;
-                self.file_tree.clear();
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.fetch_rx = None;
+                self.fetch_pending_iid = None;
+                if matches!(self.diff_load_state, DiffLoadState::Loading) {
+                    self.diff_load_state =
+                        DiffLoadState::Error("Diff fetch failed.".into());
+                    self.diff_display_lines =
+                        vec![Line::from("Diff fetch failed.")];
+                }
             }
+            Err(mpsc::TryRecvError::Empty) => {}
         }
     }
 
@@ -198,10 +313,82 @@ impl AppState {
         self.diff_scroll = 0;
         self.diff_loaded_iid = Some(iid);
         self.diff_load_state = if parsed.files.is_empty() {
+            self.diff_display_lines =
+                vec![Line::from("No changes in this merge request.")];
             DiffLoadState::Error("No changes in this merge request.".into())
         } else {
             DiffLoadState::Loaded
         };
+        if !parsed.files.is_empty() {
+            self.refresh_diff_display();
+        }
+    }
+
+    fn refresh_diff_display(&mut self) {
+        let Some(diff) = self.current_diff().cloned() else {
+            self.diff_display_lines = vec![Line::from("No diff loaded.")];
+            return;
+        };
+
+        let Some(file) = diff.files.get(self.file_selected).cloned() else {
+            self.diff_display_lines = vec![Line::from("Select a file to view its diff.")];
+            return;
+        };
+
+        self.diff_display_lines = render_diff_file(&file, None, self.color_scheme);
+        self.diff_scroll = self
+            .diff_scroll
+            .min(self.diff_display_lines.len().saturating_sub(1));
+        self.loading_tick = 0;
+        self.spawn_diff_highlight(file);
+    }
+
+    fn spawn_diff_highlight(&mut self, file: DiffFile) {
+        if crate::diff::build_highlight_source(&file).is_empty() {
+            self.diff_highlighting = false;
+            self.highlight_rx = None;
+            return;
+        }
+
+        self.diff_highlighting = true;
+        self.loading_tick = 0;
+        let (tx, rx) = mpsc::channel();
+        self.highlight_rx = Some(rx);
+        let scheme = self.color_scheme;
+
+        thread::spawn(move || {
+            let lines = match highlight_diff_file(&file, scheme) {
+                Ok(syntax) => render_diff_file(&file, Some(&syntax), scheme),
+                Err(_) => render_diff_file(&file, None, scheme),
+            };
+            let _ = tx.send(lines);
+        });
+    }
+
+    pub fn poll_diff_highlight(&mut self) {
+        if self.diff_highlighting {
+            self.loading_tick = self.loading_tick.wrapping_add(1);
+        }
+
+        let Some(rx) = self.highlight_rx.as_ref() else {
+            return;
+        };
+
+        match rx.try_recv() {
+            Ok(lines) => {
+                self.diff_display_lines = lines;
+                self.diff_scroll = self
+                    .diff_scroll
+                    .min(self.diff_display_lines.len().saturating_sub(1));
+                self.diff_highlighting = false;
+                self.highlight_rx = None;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.diff_highlighting = false;
+                self.highlight_rx = None;
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
     }
 
     fn sync_file_tree_selection(&mut self) {
@@ -220,24 +407,12 @@ impl AppState {
         self.diff_cache.get(&iid)
     }
 
-    pub fn diff_rendered_lines(&self) -> Vec<Line<'static>> {
-        match &self.diff_load_state {
-            DiffLoadState::Idle => vec![Line::from("Open the Diff tab to load changes.")],
-            DiffLoadState::Loading => vec![Line::from("Loading diff...")],
-            DiffLoadState::Error(message) => vec![Line::from(message.clone())],
-            DiffLoadState::Loaded => {
-                let Some(diff) = self.current_diff() else {
-                    return vec![Line::from("No diff loaded.")];
-                };
-                let Some(file) = diff.files.get(self.file_selected) else {
-                    return vec![Line::from("Select a file to view its diff.")];
-                };
+    pub fn diff_line_count(&self) -> usize {
+        self.diff_display_lines.len()
+    }
 
-                let mut lines = vec![Line::from(format!("── {} ──", file.path))];
-                lines.extend(render_file_lines(file));
-                lines
-            }
-        }
+    pub fn diff_display_lines(&self) -> &[Line<'static>] {
+        &self.diff_display_lines
     }
 
     pub fn handle_key(&mut self, key: KeyCode) -> AppAction {
@@ -251,6 +426,18 @@ impl AppState {
             KeyCode::Char('3') => {
                 self.focus = FocusedPane::Diff;
                 self.content_tab = ContentTab::Diff;
+                self.ensure_diff_loaded();
+            }
+            KeyCode::Char('4') => {
+                self.focus = FocusedPane::Diff;
+                self.content_tab = ContentTab::Diff;
+                self.diff_subfocus = DiffSubFocus::FileTree;
+                self.ensure_diff_loaded();
+            }
+            KeyCode::Char('5') => {
+                self.focus = FocusedPane::Diff;
+                self.content_tab = ContentTab::Diff;
+                self.diff_subfocus = DiffSubFocus::Hunks;
                 self.ensure_diff_loaded();
             }
             KeyCode::Tab => {
@@ -303,7 +490,7 @@ impl AppState {
             FocusedPane::Diff => match self.diff_subfocus {
                 DiffSubFocus::FileTree => self.select_next_file(),
                 DiffSubFocus::Hunks => {
-                    let max = self.diff_rendered_lines().len().saturating_sub(1);
+                    let max = self.diff_line_count().saturating_sub(1);
                     if self.diff_scroll < max {
                         self.diff_scroll += 1;
                     }
@@ -379,6 +566,7 @@ impl AppState {
         self.file_selected = file_index;
         self.diff_scroll = 0;
         self.sync_file_tree_selection();
+        self.refresh_diff_display();
     }
 }
 
@@ -397,6 +585,14 @@ mod tests {
         state.handle_key(KeyCode::Char('3'));
         assert_eq!(state.focus, FocusedPane::Diff);
         assert_eq!(state.content_tab, ContentTab::Diff);
+
+        state.handle_key(KeyCode::Char('4'));
+        assert_eq!(state.focus, FocusedPane::Diff);
+        assert_eq!(state.diff_subfocus, DiffSubFocus::FileTree);
+
+        state.handle_key(KeyCode::Char('5'));
+        assert_eq!(state.focus, FocusedPane::Diff);
+        assert_eq!(state.diff_subfocus, DiffSubFocus::Hunks);
 
         state.handle_key(KeyCode::Char('1'));
         assert_eq!(state.focus, FocusedPane::Mrs);

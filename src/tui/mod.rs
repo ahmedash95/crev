@@ -16,17 +16,21 @@ use crate::mr::MergeRequest;
 
 use state::{AppAction, AppState};
 
+use crate::terminal_theme::TerminalColorScheme;
+
 pub fn run(
     mrs: Vec<MergeRequest>,
     project_label: String,
     glab: crate::glab::GlabClient,
 ) -> anyhow::Result<()> {
+    let color_scheme = TerminalColorScheme::detect();
+
     enable_raw_mode()?;
     stdout().execute(EnterAlternateScreen)?;
 
     let backend = CrosstermBackend::new(stdout());
     let mut terminal = Terminal::new(backend)?;
-    let mut state = AppState::new(mrs, project_label, glab);
+    let mut state = AppState::new(mrs, project_label, glab, color_scheme);
     let result = run_loop(&mut terminal, &mut state);
 
     disable_raw_mode()?;
@@ -51,6 +55,9 @@ fn run_loop(
                 }
             }
         }
+
+        state.poll_diff_fetch();
+        state.poll_diff_highlight();
     }
 
     Ok(())

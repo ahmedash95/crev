@@ -1,12 +1,13 @@
 use std::collections::BTreeMap;
-use std::sync::OnceLock;
+use std::path::Path;
 
+use diffy::patch_set::{FileOperation, ParseOptions, PatchKind, PatchSet};
+use diffy::{Hunk, Line as DiffyLine, Patch};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use syntect::easy::HighlightLines;
-use syntect::highlighting::{Theme, ThemeSet};
-use syntect::parsing::SyntaxSet;
-use syntect_tui::into_span;
+
+use crate::syntax_text::SyntaxText;
+use crate::terminal_theme::TerminalColorScheme;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiffLineKind {
@@ -52,107 +53,114 @@ pub struct FileTreeEntry {
     pub is_dir: bool,
 }
 
-pub fn parse_unified_diff(raw: &str) -> ParsedDiff {
+pub fn parse_unified_diff(raw: &str) -> anyhow::Result<ParsedDiff> {
     let mut files = Vec::new();
-    let mut current_file: Option<DiffFile> = None;
-    let mut current_hunk: Option<DiffHunk> = None;
+    let mut patches = PatchSet::parse(raw, ParseOptions::gitdiff());
 
-    for line in raw.lines() {
-        if line.starts_with("diff --git ") {
-            if let Some(mut file) = current_file.take() {
-                if let Some(hunk) = current_hunk.take() {
-                    file.hunks.push(hunk);
-                }
-                files.push(file);
+    while let Some(result) = patches.next() {
+        let file_patch = result.map_err(|error| anyhow::anyhow!("failed to parse diff: {error}"))?;
+        let operation = file_patch.operation().strip_prefix(1);
+        let (path, old_path) = paths_from_operation(&operation);
+
+        match file_patch.patch() {
+            PatchKind::Text(patch) => {
+                files.push(patch_to_diff_file(path, old_path, patch));
             }
-            current_file = Some(DiffFile {
-                path: String::new(),
-                old_path: None,
-                hunks: Vec::new(),
-                additions: 0,
-                deletions: 0,
-            });
-            current_hunk = None;
-            continue;
-        }
-
-        let Some(file) = &mut current_file else {
-            continue;
-        };
-
-        if line.starts_with("--- ") {
-            file.old_path = parse_diff_path(line.strip_prefix("--- ").unwrap_or(""));
-            continue;
-        }
-
-        if line.starts_with("+++ ") {
-            file.path = parse_diff_path(line.strip_prefix("+++ ").unwrap_or(""))
-                .unwrap_or_default();
-            continue;
-        }
-
-        if line.starts_with("@@") {
-            if let Some(hunk) = current_hunk.take() {
-                file.hunks.push(hunk);
+            PatchKind::Binary(_) => {
+                files.push(binary_diff_file(path, old_path));
             }
-            current_hunk = Some(DiffHunk {
-                header: line.to_string(),
-                lines: Vec::new(),
-            });
-            continue;
-        }
-
-        let kind = if line.starts_with('+') && !line.starts_with("+++") {
-            file.additions += 1;
-            DiffLineKind::Addition
-        } else if line.starts_with('-') && !line.starts_with("---") {
-            file.deletions += 1;
-            DiffLineKind::Deletion
-        } else if line.starts_with(' ') {
-            DiffLineKind::Context
-        } else {
-            DiffLineKind::Header
-        };
-
-        let diff_line = DiffLine {
-            kind,
-            content: line.to_string(),
-        };
-
-        if let Some(hunk) = &mut current_hunk {
-            hunk.lines.push(diff_line);
-        } else {
-            file.hunks.push(DiffHunk {
-                header: String::new(),
-                lines: vec![diff_line],
-            });
         }
     }
 
-    if let Some(mut file) = current_file.take() {
-        if let Some(hunk) = current_hunk.take() {
-            file.hunks.push(hunk);
-        }
-        if !file.path.is_empty() || !file.hunks.is_empty() {
-            files.push(file);
-        }
-    }
-
-    ParsedDiff { files }
+    Ok(ParsedDiff { files })
 }
 
-fn parse_diff_path(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed == "/dev/null" {
-        return None;
+fn paths_from_operation(operation: &FileOperation<'_, str>) -> (String, Option<String>) {
+    match operation {
+        FileOperation::Create(path) => (path.to_string(), None),
+        FileOperation::Delete(path) => (path.to_string(), Some(path.to_string())),
+        FileOperation::Modify { original, modified } => {
+            (modified.to_string(), Some(original.to_string()))
+        }
+        FileOperation::Rename { from, to } => (to.to_string(), Some(from.to_string())),
+        FileOperation::Copy { from, to } => (to.to_string(), Some(from.to_string())),
+    }
+}
+
+fn patch_to_diff_file(path: String, old_path: Option<String>, patch: &Patch<'_, str>) -> DiffFile {
+    let mut additions = 0;
+    let mut deletions = 0;
+    let mut hunks = Vec::new();
+
+    for hunk in patch.hunks() {
+        let mut lines = Vec::new();
+        for line in hunk.lines() {
+            let (kind, prefix) = match line {
+                DiffyLine::Context(_) => (DiffLineKind::Context, ' '),
+                DiffyLine::Delete(_) => {
+                    deletions += 1;
+                    (DiffLineKind::Deletion, '-')
+                }
+                DiffyLine::Insert(_) => {
+                    additions += 1;
+                    (DiffLineKind::Addition, '+')
+                }
+            };
+            let text = line_text(line);
+            let text = text.strip_suffix('\n').unwrap_or(text);
+            lines.push(DiffLine {
+                kind,
+                content: format!("{prefix}{text}"),
+            });
+        }
+        hunks.push(DiffHunk {
+            header: format_hunk_header(hunk),
+            lines,
+        });
     }
 
-    let path = trimmed
-        .strip_prefix("a/")
-        .or_else(|| trimmed.strip_prefix("b/"))
-        .unwrap_or(trimmed);
+    DiffFile {
+        path,
+        old_path,
+        hunks,
+        additions,
+        deletions,
+    }
+}
 
-    Some(path.to_string())
+fn binary_diff_file(path: String, old_path: Option<String>) -> DiffFile {
+    DiffFile {
+        path,
+        old_path,
+        hunks: vec![DiffHunk {
+            header: String::new(),
+            lines: vec![DiffLine {
+                kind: DiffLineKind::Header,
+                content: "Binary file (not shown)".into(),
+            }],
+        }],
+        additions: 0,
+        deletions: 0,
+    }
+}
+
+fn format_hunk_header(hunk: &Hunk<'_, str>) -> String {
+    let mut header = format!(
+        "@@ -{} +{} @@",
+        hunk.old_range(),
+        hunk.new_range()
+    );
+    if let Some(context) = hunk.function_context() {
+        header.push(' ');
+        header.push_str(context);
+    }
+    header
+}
+
+fn line_text<'a>(line: &'a DiffyLine<'a, str>) -> &'a str {
+    match line {
+        DiffyLine::Context(text) | DiffyLine::Delete(text) | DiffyLine::Insert(text) => text,
+    }
 }
 
 pub fn build_file_tree(files: &[DiffFile]) -> Vec<FileTreeEntry> {
@@ -238,52 +246,102 @@ pub fn tree_row_for_file(tree: &[FileTreeEntry], file_index: usize) -> Option<us
     tree.iter().position(|entry| entry.file_index == Some(file_index))
 }
 
-struct HighlighterState {
-    syntax_set: SyntaxSet,
-    theme: Theme,
-}
-
-static HIGHLIGHTER: OnceLock<HighlighterState> = OnceLock::new();
-
-fn highlighter_state() -> &'static HighlighterState {
-    HIGHLIGHTER.get_or_init(|| {
-        let syntax_set = SyntaxSet::load_defaults_newlines();
-        let theme_set = ThemeSet::load_defaults();
-        let theme = theme_set.themes["base16-ocean.dark"].clone();
-        HighlighterState { syntax_set, theme }
-    })
-}
-
-pub fn render_file_lines(file: &DiffFile) -> Vec<Line<'static>> {
-    let state = highlighter_state();
-    let extension = file
-        .path
-        .rsplit('.')
-        .next()
-        .unwrap_or("");
-    let syntax = state
-        .syntax_set
-        .find_syntax_by_extension(extension)
-        .or_else(|| state.syntax_set.find_syntax_by_name("Plain Text"));
-
+pub fn build_highlight_source(file: &DiffFile) -> String {
     let mut lines = Vec::new();
+    for hunk in &file.hunks {
+        for line in &hunk.lines {
+            match line.kind {
+                DiffLineKind::Context | DiffLineKind::Addition | DiffLineKind::Deletion => {
+                    lines.push(line.content[1..].to_string());
+                }
+                _ => {}
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+pub fn render_diff_file(
+    file: &DiffFile,
+    syntax: Option<&SyntaxText>,
+    scheme: TerminalColorScheme,
+) -> Vec<Line<'static>> {
+    let mut lines = vec![Line::from(format!("── {} ──", file.path))];
+    let mut highlight_idx = 0usize;
 
     for hunk in &file.hunks {
         if !hunk.header.is_empty() {
             lines.push(header_line(&hunk.header));
         }
 
-        for diff_line in &hunk.lines {
-            lines.push(render_diff_line(
-                diff_line,
-                syntax,
-                &state.syntax_set,
-                &state.theme,
-            ));
+        for line in &hunk.lines {
+            match line.kind {
+                DiffLineKind::Header => lines.push(header_line(&line.content)),
+                DiffLineKind::Deletion => {
+                    lines.push(highlighted_diff_line(
+                        '-',
+                        scheme.diff_deletion_prefix_fg(),
+                        scheme.diff_deletion_bg(),
+                        scheme.default_text_color(),
+                        highlight_idx,
+                        syntax,
+                        &line.content[1..],
+                    ));
+                    highlight_idx += 1;
+                }
+                DiffLineKind::Addition => {
+                    lines.push(highlighted_diff_line(
+                        '+',
+                        scheme.diff_addition_prefix_fg(),
+                        scheme.diff_addition_bg(),
+                        scheme.default_text_color(),
+                        highlight_idx,
+                        syntax,
+                        &line.content[1..],
+                    ));
+                    highlight_idx += 1;
+                }
+                DiffLineKind::Context => {
+                    lines.push(highlighted_diff_line(
+                        ' ',
+                        Color::DarkGray,
+                        Color::Reset,
+                        scheme.default_text_color(),
+                        highlight_idx,
+                        syntax,
+                        &line.content[1..],
+                    ));
+                    highlight_idx += 1;
+                }
+            }
         }
     }
 
     lines
+}
+
+pub fn extend_line_background(line: Line<'static>, width: u16) -> Line<'static> {
+    if width == 0 {
+        return line;
+    }
+
+    let bg = line.spans.iter().find_map(|span| span.style.bg);
+    let Some(bg) = bg else {
+        return line;
+    };
+
+    let used = line.width();
+    let pad = (width as usize).saturating_sub(used);
+    if pad == 0 {
+        return line;
+    }
+
+    let mut spans = line.spans;
+    spans.push(Span::styled(
+        " ".repeat(pad),
+        Style::default().bg(bg),
+    ));
+    Line::from(spans)
 }
 
 fn header_line(text: &str) -> Line<'static> {
@@ -293,79 +351,72 @@ fn header_line(text: &str) -> Line<'static> {
     ))
 }
 
-fn render_diff_line(
-    diff_line: &DiffLine,
-    syntax: Option<&syntect::parsing::SyntaxReference>,
-    syntax_set: &SyntaxSet,
-    theme: &Theme,
-) -> Line<'static> {
-    match diff_line.kind {
-        DiffLineKind::Header => header_line(&diff_line.content),
-        DiffLineKind::Deletion => Line::from(Span::styled(
-            diff_line.content.clone(),
-            Style::default().fg(Color::Red),
-        )),
-        DiffLineKind::Addition => highlight_code_line(
-            '+',
-            &diff_line.content[1..],
-            Color::Green,
-            syntax,
-            syntax_set,
-            theme,
-        ),
-        DiffLineKind::Context => highlight_code_line(
-            ' ',
-            &diff_line.content[1..],
-            Color::Gray,
-            syntax,
-            syntax_set,
-            theme,
-        ),
-    }
-}
-
-fn highlight_code_line(
+fn highlighted_diff_line(
     prefix: char,
-    code: &str,
-    prefix_color: Color,
-    syntax: Option<&syntect::parsing::SyntaxReference>,
-    syntax_set: &SyntaxSet,
-    theme: &Theme,
+    prefix_fg: Color,
+    bg: Color,
+    fallback_fg: Color,
+    highlight_idx: usize,
+    syntax: Option<&SyntaxText>,
+    fallback: &str,
 ) -> Line<'static> {
-    let mut spans = vec![Span::styled(
-        prefix.to_string(),
-        Style::default().fg(prefix_color),
-    )];
+    let line_bg = if bg == Color::Reset { None } else { Some(bg) };
+    let prefix_style = match line_bg {
+        Some(bg) => Style::default().fg(prefix_fg).bg(bg),
+        None => Style::default().fg(prefix_fg),
+    };
+    let mut spans = vec![Span::styled(prefix.to_string(), prefix_style)];
 
-    if let Some(syntax) = syntax {
-        let mut highlighter = HighlightLines::new(syntax, theme);
-        let highlighted = highlighter.highlight_line(code, syntax_set);
-        if let Ok(segments) = highlighted {
-            for segment in segments {
-                if let Ok(span) = into_span(segment) {
-                    spans.push(Span::styled(
-                        span.content.into_owned(),
-                        span.style,
-                    ));
-                }
-            }
+    if let Some(highlighted) = syntax.and_then(|text| text.line(highlight_idx)) {
+        if highlighted.spans.len() > 1
+            || syntax.is_some_and(|text| text.is_highlighted(highlight_idx))
+        {
+            spans.extend(spans_with_background(&highlighted.spans, line_bg));
+            return Line::from(spans);
+        }
+        if !highlighted.spans.is_empty() {
+            spans.extend(spans_with_background(&highlighted.spans, line_bg));
             return Line::from(spans);
         }
     }
 
-    spans.push(Span::raw(code.to_string()));
+    let fallback_style = match line_bg {
+        Some(bg) => Style::default().fg(fallback_fg).bg(bg),
+        None => Style::default().fg(fallback_fg),
+    };
+    spans.push(Span::styled(fallback.to_string(), fallback_style));
     Line::from(spans)
 }
 
-pub fn build_tree_line(entry: &FileTreeEntry, selected: bool) -> Line<'static> {
+fn spans_with_background(spans: &[Span<'static>], bg: Option<Color>) -> Vec<Span<'static>> {
+    spans
+        .iter()
+        .map(|span| {
+            let style = match bg {
+                Some(bg) => span.style.bg(bg),
+                None => span.style,
+            };
+            Span::styled(span.content.to_string(), style)
+        })
+        .collect()
+}
+
+pub fn highlight_diff_file(
+    file: &DiffFile,
+    scheme: TerminalColorScheme,
+) -> anyhow::Result<SyntaxText> {
+    let source = build_highlight_source(file);
+    if source.is_empty() {
+        anyhow::bail!("no highlightable lines");
+    }
+    SyntaxText::highlight(&source, Path::new(&file.path), scheme)
+}
+
+pub fn build_tree_line(entry: &FileTreeEntry, scheme: TerminalColorScheme) -> Line<'static> {
     let indent = "  ".repeat(entry.depth);
     let mut spans = vec![Span::raw(indent)];
 
-    let name_style = if selected {
-        Style::default()
-            .fg(Color::Cyan)
-            .add_modifier(Modifier::BOLD | Modifier::REVERSED)
-    } else if entry.is_dir {
+    let name_style = if entry.is_dir {
         Style::default().fg(Color::Yellow)
     } else {
         Style::default()
@@ -377,12 +428,16 @@ pub fn build_tree_line(entry: &FileTreeEntry, selected: bool) -> Line<'static> {
         spans.push(Span::raw(" "));
         spans.push(Span::styled(
             format!("+{}", entry.additions),
-            Style::default().fg(Color::Green),
+            Style::default()
+                .fg(scheme.file_tree_addition_fg())
+                .add_modifier(Modifier::DIM),
         ));
         spans.push(Span::raw(" "));
         spans.push(Span::styled(
             format!("-{}", entry.deletions),
-            Style::default().fg(Color::Red),
+            Style::default()
+                .fg(scheme.file_tree_deletion_fg())
+                .add_modifier(Modifier::DIM),
         ));
     }
 
@@ -396,7 +451,7 @@ mod tests {
 
     fn fixture_diff() -> ParsedDiff {
         let raw = fs::read_to_string("tests/fixtures/mr_diff.patch").unwrap();
-        parse_unified_diff(&raw)
+        parse_unified_diff(&raw).unwrap()
     }
 
     #[test]
@@ -452,18 +507,64 @@ mod tests {
     #[test]
     fn rust_highlighting_produces_multiple_spans() {
         let diff = fixture_diff();
-        let lines = render_file_lines(&diff.files[0]);
+        let syntax = highlight_diff_file(&diff.files[0], TerminalColorScheme::Dark).unwrap();
+        assert!(syntax.is_highlighted(0));
+        let lines = render_diff_file(&diff.files[0], Some(&syntax), TerminalColorScheme::Dark);
         let highlighted = lines
             .iter()
             .find(|line| {
-                line.spans.len() > 1
+                line.spans.first().is_some_and(|span| span.content.starts_with('+'))
+                    && line.spans.len() > 2
                     && line
                         .spans
                         .iter()
-                        .any(|span| span.content.contains("ratatui"))
+                        .any(|span| span.content.contains("Style"))
             })
-            .expect("expected a highlighted line");
+            .expect("expected a highlighted addition line");
 
         assert!(highlighted.spans.len() > 2);
+        assert!(
+            highlighted
+                .spans
+                .iter()
+                .all(|span| span.style.bg == Some(TerminalColorScheme::Dark.diff_addition_bg())),
+            "addition lines should carry a green background"
+        );
+    }
+
+    #[test]
+    fn deletion_lines_use_red_background() {
+        let diff = fixture_diff();
+        let lines = render_diff_file(&diff.files[0], None, TerminalColorScheme::Dark);
+        let deletion = lines
+            .iter()
+            .find(|line| line.spans.first().is_some_and(|span| span.content.starts_with('-')))
+            .expect("expected a deletion line");
+
+        assert!(
+            deletion
+                .spans
+                .iter()
+                .all(|span| span.style.bg == Some(TerminalColorScheme::Dark.diff_deletion_bg())),
+            "deletion lines should carry a red background"
+        );
+    }
+
+    #[test]
+    fn extend_line_background_pads_to_width() {
+        let line = Line::from(Span::styled(
+            "+added",
+            Style::default()
+                .fg(Color::Green)
+                .bg(TerminalColorScheme::Dark.diff_addition_bg()),
+        ));
+        let extended = extend_line_background(line, 20);
+        assert!(extended.width() >= 20);
+        assert!(
+            extended
+                .spans
+                .last()
+                .is_some_and(|span| span.style.bg == Some(TerminalColorScheme::Dark.diff_addition_bg()))
+        );
     }
 }

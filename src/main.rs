@@ -4,6 +4,8 @@ mod diff;
 mod glab;
 mod markdown;
 mod mr;
+mod syntax_text;
+mod terminal_theme;
 mod tui;
 
 use config::Config;

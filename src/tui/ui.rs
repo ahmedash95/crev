@@ -6,10 +6,10 @@ use ratatui::{
     Frame,
 };
 
-use crate::diff::build_tree_line;
+use crate::diff::{build_tree_line, extend_line_background};
 use crate::mr::build_list_line;
 
-use super::state::{AppState, ContentTab, DiffSubFocus, FocusedPane};
+use super::state::{AppState, ContentTab, DiffLoadState, DiffSubFocus, FocusedPane};
 
 pub fn draw(frame: &mut Frame, state: &mut AppState) {
     let area = frame.area();
@@ -56,6 +56,16 @@ fn content_tab_title(state: &AppState) -> Line<'static> {
         Span::styled(" │ ", divider),
         Span::styled(" [3] Diff ", diff_style),
     ])
+}
+
+fn diff_subpane_title(label: &str, number: char, active: bool) -> Line<'static> {
+    let style = if active {
+        Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+
+    Line::from(Span::styled(format!(" [{number}] {label} "), style))
 }
 
 fn render_mr_list(frame: &mut Frame, area: ratatui::layout::Rect, state: &mut AppState) {
@@ -119,52 +129,71 @@ fn render_diff_body(frame: &mut Frame, area: ratatui::layout::Rect, state: &mut 
     let tree_items: Vec<ListItem> = state
         .file_tree
         .iter()
-        .enumerate()
-        .map(|(index, entry)| {
-            let selected = state
-                .file_tree_state
-                .selected()
-                .is_some_and(|selected| selected == index);
-            ListItem::new(build_tree_line(entry, selected))
-        })
+        .map(|entry| ListItem::new(build_tree_line(entry, state.color_scheme)))
         .collect();
-
-    let tree_highlight = if tree_focused {
-        Style::default().add_modifier(Modifier::REVERSED)
-    } else {
-        Style::default().add_modifier(Modifier::DIM)
-    };
 
     let tree = List::new(tree_items)
         .block(pane_block(
-            Line::from(Span::raw(" Files ")),
+            diff_subpane_title("Files", '4', tree_focused),
             tree_focused,
         ))
-        .highlight_style(tree_highlight)
+        .highlight_style(state.color_scheme.list_selection_style(tree_focused))
         .highlight_symbol("▸ ");
 
     frame.render_stateful_widget(tree, tree_area, &mut state.file_tree_state);
 
-    let hunk_lines = state.diff_rendered_lines();
-    let paragraph = Paragraph::new(hunk_lines).scroll((state.diff_scroll as u16, 0));
-    let hunk_block = pane_block(
-        Line::from(Span::raw(" Diff ")),
-        hunks_focused,
-    );
+    let mut diff_title = diff_subpane_title("Diff", '5', hunks_focused);
+    if state.is_diff_loading() {
+        diff_title = Line::from(vec![
+            Span::styled(" [5] Diff ", {
+                if hunks_focused {
+                    Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::DarkGray)
+                }
+            }),
+            Span::styled(
+                "(loading…)",
+                Style::default().fg(Color::Cyan),
+            ),
+        ]);
+    }
+
+    let hunk_lines = if matches!(state.diff_load_state, DiffLoadState::Loading) {
+        state.loading_display_lines()
+    } else {
+        state.diff_display_lines().to_vec()
+    };
+    let hunk_block = pane_block(diff_title, hunks_focused);
     let hunk_inner = hunk_block.inner(hunk_area);
     frame.render_widget(hunk_block, hunk_area);
-    frame.render_widget(paragraph, hunk_inner);
+    let hunk_width = hunk_inner.width;
+    let padded_lines: Vec<_> = hunk_lines
+        .into_iter()
+        .map(|line| extend_line_background(line, hunk_width))
+        .collect();
+    frame.render_widget(
+        Paragraph::new(padded_lines).scroll((state.diff_scroll as u16, 0)),
+        hunk_inner,
+    );
 }
 
 fn render_status_bar(frame: &mut Frame, area: ratatui::layout::Rect, state: &AppState) {
     let focus_label = match state.focus {
         FocusedPane::Mrs => "[1] MRs",
         FocusedPane::Detail => "[2] Detail",
-        FocusedPane::Diff => "[3] Diff",
+        FocusedPane::Diff => match state.diff_subfocus {
+            DiffSubFocus::FileTree => "[4] Files",
+            DiffSubFocus::Hunks => "[5] Diff",
+        },
     };
 
     let diff_hint = if state.focus == FocusedPane::Diff {
-        "  │  Tab/h/l sub-focus"
+        if state.is_diff_loading() {
+            "  │  4 Files  5 Diff  │  Tab/h/l  │  loading"
+        } else {
+            "  │  4 Files  5 Diff  │  Tab/h/l"
+        }
     } else {
         ""
     };
@@ -174,9 +203,9 @@ fn render_status_bar(frame: &mut Frame, area: ratatui::layout::Rect, state: &App
         Span::styled(&state.project_label, Style::default().add_modifier(Modifier::BOLD)),
         Span::raw("  │  Focus: "),
         Span::styled(focus_label, Style::default().add_modifier(Modifier::BOLD)),
-        Span::raw("  │  1 MRs  2 Detail  3 Diff  │  j/k move"),
+        Span::raw("  │  1 MRs  2 Detail  3 Diff"),
         Span::raw(diff_hint),
-        Span::raw("  │  q quit"),
+        Span::raw("  │  j/k move  │  q quit"),
     ]);
 
     frame.render_widget(Paragraph::new(line), area);
