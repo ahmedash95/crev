@@ -6,7 +6,7 @@ use ratatui::{
     widgets::{Block, Borders, Clear, List, ListItem, Paragraph},
 };
 
-use crate::diff::{DiffPane, build_tree_line, wrap_lines_to_width};
+use crate::diff::{DiffPane, build_tree_line, extend_lines_background, wrap_lines_to_width};
 use crate::mr::build_list_line;
 
 use super::state::{AppState, ContentTab, DiffLoadState, DiffSubFocus, FocusedPane};
@@ -171,12 +171,13 @@ fn render_diff_body(frame: &mut Frame, area: ratatui::layout::Rect, state: &mut 
     let hunk_inner = hunk_block.inner(hunk_area);
     let hunk_width = hunk_inner.width;
     let wrapped_lines = wrap_lines_to_width(hunk_lines, hunk_width);
+    let display_lines = extend_lines_background(wrapped_lines, hunk_width);
 
     // Paint the block (border + title) first into a clean rect; DiffPane is bounds-checked to
     // hunk_inner so it can never touch the border cells. This keeps the right/top/bottom borders
     // intact regardless of the diff content's last-column rendering.
     frame.render_widget(hunk_block, hunk_area);
-    frame.render_widget(DiffPane::new(wrapped_lines, state.diff_scroll), hunk_inner);
+    frame.render_widget(DiffPane::new(display_lines, state.diff_scroll), hunk_inner);
 
     frame.render_stateful_widget(tree, tree_area, &mut state.file_tree_state);
 }

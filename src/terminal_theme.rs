@@ -44,14 +44,15 @@ impl TerminalColorScheme {
 
     pub fn diff_addition_bg(self) -> Color {
         match self {
-            Self::Dark => Color::Indexed(22),
+            // Soft green wash — vivid indexed greens (e.g. 22) read too heavy on dark terminals.
+            Self::Dark => Color::Rgb(24, 42, 29),
             Self::Light => Color::Indexed(194),
         }
     }
 
     pub fn diff_deletion_bg(self) -> Color {
         match self {
-            Self::Dark => Color::Indexed(52),
+            Self::Dark => Color::Rgb(42, 24, 24),
             Self::Light => Color::Indexed(224),
         }
     }

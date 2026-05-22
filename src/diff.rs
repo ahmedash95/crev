@@ -10,6 +10,42 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 use unicode_width::UnicodeWidthStr;
 
+const DISPLAY_TAB_STOP: usize = 4;
+
+/// Expand `\t` to spaces so terminal tab stops cannot paint columns outside our buffer cells.
+fn expand_tabs(text: &str, start_col: usize, tab_stop: usize) -> String {
+    if !text.contains('\t') {
+        return text.to_string();
+    }
+
+    let mut out = String::with_capacity(text.len());
+    let mut col = start_col;
+    for ch in text.chars() {
+        if ch == '\t' {
+            let rem = col % tab_stop;
+            let advance = if rem == 0 { tab_stop } else { tab_stop - rem };
+            out.extend(std::iter::repeat_n(' ', advance));
+            col += advance;
+        } else {
+            out.push(ch);
+            col += unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        }
+    }
+    out
+}
+
+fn leading_whitespace_run(text: &str) -> &str {
+    let mut end = 0;
+    for (idx, ch) in text.char_indices() {
+        if ch == ' ' {
+            end = idx + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    &text[..end]
+}
+
 use crate::syntax_text::SyntaxText;
 use crate::terminal_theme::TerminalColorScheme;
 
@@ -113,6 +149,7 @@ fn patch_to_diff_file(path: String, old_path: Option<String>, patch: &Patch<'_, 
             };
             let text = line_text(line);
             let text = text.strip_suffix('\n').unwrap_or(text);
+            let text = expand_tabs(text, 0, DISPLAY_TAB_STOP);
             lines.push(DiffLine {
                 kind,
                 content: format!("{prefix}{text}"),
@@ -316,14 +353,12 @@ pub fn render_diff_file(
 
 /// Display width of a line as [`Paragraph`] lays it out: per-grapheme widths with embedded `\n`
 /// omitted (see `ratatui::text::Span::styled_graphemes`).
-#[cfg_attr(not(test), allow(dead_code))]
 fn paragraph_line_display_width(line: &Line<'_>) -> usize {
     line.styled_graphemes(Style::default())
         .map(|g| g.symbol.width())
         .sum()
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn extend_line_background(line: Line<'static>, width: u16) -> Line<'static> {
     if width == 0 {
         return line;
@@ -343,6 +378,14 @@ pub fn extend_line_background(line: Line<'static>, width: u16) -> Line<'static> 
     let mut spans = line.spans;
     spans.push(Span::styled(" ".repeat(pad), Style::default().bg(bg)));
     Line::from(spans)
+}
+
+/// Pad each wrapped row so addition/deletion backgrounds extend to `width` columns.
+pub fn extend_lines_background(lines: Vec<Line<'static>>, width: u16) -> Vec<Line<'static>> {
+    lines
+        .into_iter()
+        .map(|line| extend_line_background(line, width))
+        .collect()
 }
 
 /// Custom widget that paints already-wrapped diff lines directly into a `Buffer`. We bypass
@@ -381,11 +424,22 @@ impl Widget for DiffPane {
                 break;
             }
 
-            // Apply the row's background (if any) by styling the whole row rect once, so the
-            // colored bar covers cells the grapheme loop won't write.
-            if let Some(bg) = line.spans.iter().find_map(|span| span.style.bg) {
-                let row_rect = Rect::new(area.left(), y, area.width, 1);
-                buf.set_style(row_rect, Style::default().bg(bg));
+            let line_bg = line
+                .spans
+                .iter()
+                .find_map(|span| span.style.bg)
+                .filter(|bg| *bg != Color::Reset);
+
+            // Paint every cell in the row explicitly. `buf.set_style` alone is not enough for
+            // leading whitespace (and tab-expanded indent): some terminals only apply background
+            // when a glyph is written, so indent columns can look uncolored otherwise.
+            if let Some(bg) = line_bg {
+                let row_bg = Style::default().bg(bg);
+                for x in area.left()..max_x {
+                    if let Some(cell) = buf.cell_mut((x, y)) {
+                        cell.set_symbol(" ").set_style(row_bg);
+                    }
+                }
             }
 
             let mut x = area.left();
@@ -498,14 +552,18 @@ fn highlighted_diff_line(
     let mut spans = vec![Span::styled(prefix.to_string(), prefix_style)];
 
     if let Some(highlighted) = syntax.and_then(|text| text.line(highlight_idx)) {
-        if highlighted.spans.len() > 1
+        let content_spans = if highlighted.spans.len() > 1
             || syntax.is_some_and(|text| text.is_highlighted(highlight_idx))
         {
-            spans.extend(spans_with_background(&highlighted.spans, line_bg));
-            return Line::from(spans);
-        }
-        if !highlighted.spans.is_empty() {
-            spans.extend(spans_with_background(&highlighted.spans, line_bg));
+            spans_with_background(&highlighted.spans, line_bg)
+        } else if !highlighted.spans.is_empty() {
+            spans_with_background(&highlighted.spans, line_bg)
+        } else {
+            Vec::new()
+        };
+
+        if !content_spans.is_empty() {
+            spans.extend(restore_leading_whitespace(fallback, content_spans, line_bg));
             return Line::from(spans);
         }
     }
@@ -529,6 +587,35 @@ fn spans_with_background(spans: &[Span<'static>], bg: Option<Color>) -> Vec<Span
             Span::styled(span.content.to_string(), style)
         })
         .collect()
+}
+
+/// Syntect occasionally omits leading indentation from highlighted tokens; put it back so the
+/// diff background covers the full indent run.
+fn restore_leading_whitespace(
+    fallback: &str,
+    spans: Vec<Span<'static>>,
+    line_bg: Option<Color>,
+) -> Vec<Span<'static>> {
+    let leading = leading_whitespace_run(fallback);
+    if leading.is_empty() {
+        return spans;
+    }
+
+    let rendered: String = spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect();
+    if rendered.starts_with(leading) {
+        return spans;
+    }
+
+    let mut style = Style::default();
+    if let Some(bg) = line_bg {
+        style = style.bg(bg);
+    }
+    let mut out = vec![Span::styled(leading.to_string(), style)];
+    out.extend(spans);
+    out
 }
 
 pub fn highlight_diff_file(
@@ -582,6 +669,111 @@ mod tests {
     fn fixture_diff() -> ParsedDiff {
         let raw = fs::read_to_string("tests/fixtures/mr_diff.patch").unwrap();
         parse_unified_diff(&raw).unwrap()
+    }
+
+    #[test]
+    fn addition_indent_spans_carry_background() {
+        let raw = "diff --git a/t.rs b/t.rs\n--- a/t.rs\n+++ b/t.rs\n@@ -1 +1,2 @@\n fn main() {\n+        let x = 1;\n }\n";
+        let diff = parse_unified_diff(raw).unwrap();
+        let file = &diff.files[0];
+        let syntax = highlight_diff_file(file, TerminalColorScheme::Dark).unwrap();
+        let lines = render_diff_file(file, Some(&syntax), TerminalColorScheme::Dark);
+        let addition = lines
+            .iter()
+            .find(|line| {
+                line.spans
+                    .first()
+                    .is_some_and(|span| span.content.starts_with('+'))
+            })
+            .expect("addition line");
+
+        let bg = TerminalColorScheme::Dark.diff_addition_bg();
+        assert!(
+            addition.spans.iter().all(|span| span.style.bg == Some(bg)),
+            "all spans including indent whitespace should have addition background"
+        );
+
+        let wrapped = wrap_lines_to_width(vec![addition.clone()], 80);
+        let display = extend_lines_background(wrapped, 80);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 1));
+        DiffPane::new(display, 0).render(Rect::new(0, 0, 80, 1), &mut buf);
+
+        for x in 0..80 {
+            assert_eq!(
+                buf[(x, 0)].bg,
+                bg,
+                "column {x} should have addition background (symbol={:?})",
+                buf[(x, 0)].symbol()
+            );
+        }
+    }
+
+    #[test]
+    fn addition_tab_indent_spans_carry_background() {
+        let raw = "diff --git a/t.rs b/t.rs\n--- a/t.rs\n+++ b/t.rs\n@@ -1 +1,2 @@\n fn main() {\n+\tlet x = 1;\n }\n";
+        let diff = parse_unified_diff(raw).unwrap();
+        let file = &diff.files[0];
+        let syntax = highlight_diff_file(file, TerminalColorScheme::Dark).unwrap();
+        let lines = render_diff_file(file, Some(&syntax), TerminalColorScheme::Dark);
+        let addition = lines
+            .iter()
+            .find(|line| line.spans.first().is_some_and(|s| s.content.starts_with('+')))
+            .expect("addition line");
+
+        let bg = TerminalColorScheme::Dark.diff_addition_bg();
+        for (i, span) in addition.spans.iter().enumerate() {
+            assert_eq!(
+                span.style.bg,
+                Some(bg),
+                "span {i} {:?} missing bg",
+                span.content.replace('\t', "\\t")
+            );
+        }
+
+        let display = extend_lines_background(wrap_lines_to_width(vec![addition.clone()], 80), 80);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 1));
+        DiffPane::new(display, 0).render(Rect::new(0, 0, 80, 1), &mut buf);
+
+        for x in 0..80 {
+            assert_eq!(buf[(x, 0)].bg, bg, "column {x}");
+        }
+    }
+
+    #[test]
+    fn addition_without_syntax_carries_background_on_indent() {
+        let raw = "diff --git a/t.rs b/t.rs\n--- a/t.rs\n+++ b/t.rs\n@@ -0,0 +1 @@\n+        let x = 1;\n";
+        let diff = parse_unified_diff(raw).unwrap();
+        let file = &diff.files[0];
+        let lines = render_diff_file(file, None, TerminalColorScheme::Dark);
+        let addition = lines
+            .iter()
+            .find(|line| line.spans.first().is_some_and(|s| s.content.starts_with('+')))
+            .expect("addition line");
+
+        let bg = TerminalColorScheme::Dark.diff_addition_bg();
+        assert!(addition.spans.iter().all(|span| span.style.bg == Some(bg)));
+
+        let display = extend_lines_background(wrap_lines_to_width(vec![addition.clone()], 80), 80);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 1));
+        DiffPane::new(display, 0).render(Rect::new(0, 0, 80, 1), &mut buf);
+        for x in 0..80 {
+            assert_eq!(buf[(x, 0)].bg, bg, "column {x}");
+        }
+    }
+
+    #[test]
+    fn expand_tabs_replaces_tabs_with_spaces() {
+        assert_eq!(expand_tabs("\tlet", 0, 4), "    let");
+        assert_eq!(expand_tabs("\tlet", 0, 8), "        let");
+        assert_eq!(expand_tabs(" \tx", 0, 4), "    x");
+    }
+
+    #[test]
+    fn parse_expands_tabs_in_diff_lines() {
+        let raw = "diff --git a/t.rs b/t.rs\n--- a/t.rs\n+++ b/t.rs\n@@ -0,0 +1 @@\n+\tlet x = 1;\n";
+        let diff = parse_unified_diff(raw).unwrap();
+        let line = &diff.files[0].hunks[0].lines[0];
+        assert_eq!(line.content, "+    let x = 1;");
     }
 
     #[test]
