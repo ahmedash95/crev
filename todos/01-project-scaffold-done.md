@@ -1,6 +1,6 @@
 # 01 — Project scaffold
 
-**Status:** pending
+**Status:** done
 
 ## Goals
 
@@ -29,6 +29,6 @@
 
 ## Done criteria
 
-- [ ] Requirements met
-- [ ] Tests added and passing (`cargo test`)
-- [ ] File renamed to `01-project-scaffold-done.md`
+- [x] Requirements met
+- [x] Tests added and passing (`cargo test`)
+- [x] File renamed to `01-project-scaffold-done.md`
