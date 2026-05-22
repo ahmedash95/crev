@@ -2,6 +2,8 @@
 
 **CREV** (Code Review) is a terminal UI for reviewing GitLab merge requests without leaving the shell. It wraps [glab](https://gitlab.com/gitlab-org/cli) so you can browse MRs, read metadata, and scroll through diffs in one keyboard-driven session.
 
+[![asciicast](https://asciinema.org/a/j9BAm88Q3dAX9ugy.svg)](https://asciinema.org/a/j9BAm88Q3dAX9ugy)
+
 ## Why CREV
 
 Reviewing merge requests often means jumping between the browser, terminal, and CI logs. CREV keeps the review loop in the terminal: list open MRs, inspect details, and walk file changes without opening the GitLab web UI.
