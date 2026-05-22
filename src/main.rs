@@ -1,5 +1,6 @@
 mod app;
 mod config;
+mod diff;
 mod glab;
 mod markdown;
 mod mr;

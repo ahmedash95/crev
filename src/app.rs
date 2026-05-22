@@ -17,5 +17,5 @@ pub fn run(config: Config) -> anyhow::Result<()> {
         anyhow::bail!("no open merge requests found for {project_label}");
     }
 
-    crate::tui::run(mrs, project_label)
+    crate::tui::run(mrs, project_label, client)
 }

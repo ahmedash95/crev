@@ -6,9 +6,10 @@ use ratatui::{
     Frame,
 };
 
+use crate::diff::build_tree_line;
 use crate::mr::build_list_line;
 
-use super::state::{AppState, ContentTab, FocusedPane};
+use super::state::{AppState, ContentTab, DiffSubFocus, FocusedPane};
 
 pub fn draw(frame: &mut Frame, state: &mut AppState) {
     let area = frame.area();
@@ -82,7 +83,7 @@ fn render_mr_list(frame: &mut Frame, area: ratatui::layout::Rect, state: &mut Ap
     frame.render_stateful_widget(list, area, &mut state.mr_list_state);
 }
 
-fn render_content_pane(frame: &mut Frame, area: ratatui::layout::Rect, state: &AppState) {
+fn render_content_pane(frame: &mut Frame, area: ratatui::layout::Rect, state: &mut AppState) {
     let focused = matches!(
         state.focus,
         FocusedPane::Detail | FocusedPane::Diff
@@ -104,23 +105,55 @@ fn render_detail_body(frame: &mut Frame, area: ratatui::layout::Rect, state: &Ap
     frame.render_widget(paragraph, area);
 }
 
-fn render_diff_body(frame: &mut Frame, area: ratatui::layout::Rect, state: &AppState) {
-    let lines: Vec<Line> = state
-        .diff_lines
+fn render_diff_body(frame: &mut Frame, area: ratatui::layout::Rect, state: &mut AppState) {
+    let tree_focused = state.focus == FocusedPane::Diff
+        && state.diff_subfocus == DiffSubFocus::FileTree;
+    let hunks_focused = state.focus == FocusedPane::Diff
+        && state.diff_subfocus == DiffSubFocus::Hunks;
+
+    let [tree_area, hunk_area] = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(30), Constraint::Min(10)])
+        .areas(area);
+
+    let tree_items: Vec<ListItem> = state
+        .file_tree
         .iter()
-        .map(|line| {
-            if line.starts_with('+') {
-                Line::from(Span::styled(line.as_str(), Style::default().fg(Color::Green)))
-            } else if line.starts_with('-') {
-                Line::from(Span::styled(line.as_str(), Style::default().fg(Color::Red)))
-            } else {
-                Line::from(line.as_str())
-            }
+        .enumerate()
+        .map(|(index, entry)| {
+            let selected = state
+                .file_tree_state
+                .selected()
+                .is_some_and(|selected| selected == index);
+            ListItem::new(build_tree_line(entry, selected))
         })
         .collect();
 
-    let paragraph = Paragraph::new(lines).scroll((state.diff_scroll as u16, 0));
-    frame.render_widget(paragraph, area);
+    let tree_highlight = if tree_focused {
+        Style::default().add_modifier(Modifier::REVERSED)
+    } else {
+        Style::default().add_modifier(Modifier::DIM)
+    };
+
+    let tree = List::new(tree_items)
+        .block(pane_block(
+            Line::from(Span::raw(" Files ")),
+            tree_focused,
+        ))
+        .highlight_style(tree_highlight)
+        .highlight_symbol("▸ ");
+
+    frame.render_stateful_widget(tree, tree_area, &mut state.file_tree_state);
+
+    let hunk_lines = state.diff_rendered_lines();
+    let paragraph = Paragraph::new(hunk_lines).scroll((state.diff_scroll as u16, 0));
+    let hunk_block = pane_block(
+        Line::from(Span::raw(" Diff ")),
+        hunks_focused,
+    );
+    let hunk_inner = hunk_block.inner(hunk_area);
+    frame.render_widget(hunk_block, hunk_area);
+    frame.render_widget(paragraph, hunk_inner);
 }
 
 fn render_status_bar(frame: &mut Frame, area: ratatui::layout::Rect, state: &AppState) {
@@ -130,12 +163,20 @@ fn render_status_bar(frame: &mut Frame, area: ratatui::layout::Rect, state: &App
         FocusedPane::Diff => "[3] Diff",
     };
 
+    let diff_hint = if state.focus == FocusedPane::Diff {
+        "  │  Tab/h/l sub-focus"
+    } else {
+        ""
+    };
+
     let line = Line::from(vec![
         Span::raw("Project: "),
         Span::styled(&state.project_label, Style::default().add_modifier(Modifier::BOLD)),
         Span::raw("  │  Focus: "),
         Span::styled(focus_label, Style::default().add_modifier(Modifier::BOLD)),
-        Span::raw("  │  1 MRs  2 Detail  3 Diff  │  j/k move  │  q quit"),
+        Span::raw("  │  1 MRs  2 Detail  3 Diff  │  j/k move"),
+        Span::raw(diff_hint),
+        Span::raw("  │  q quit"),
     ]);
 
     frame.render_widget(Paragraph::new(line), area);
