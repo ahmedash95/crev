@@ -1,4 +1,10 @@
+use std::io::IsTerminal;
+
 pub fn run() -> anyhow::Result<()> {
-    println!("crev: not implemented yet");
-    Ok(())
+    if !std::io::stdin().is_terminal() {
+        println!("crev: requires an interactive terminal");
+        return Ok(());
+    }
+
+    crate::tui::run()
 }
