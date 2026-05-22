@@ -6,9 +6,11 @@ use ratatui::{
     Frame,
 };
 
+use crate::mr::build_list_line;
+
 use super::state::{AppState, ContentTab, FocusedPane};
 
-pub fn draw(frame: &mut Frame, state: &AppState) {
+pub fn draw(frame: &mut Frame, state: &mut AppState) {
     let area = frame.area();
     let [body, status] = Layout::default()
         .direction(Direction::Vertical)
@@ -55,23 +57,29 @@ fn content_tab_title(state: &AppState) -> Line<'static> {
     ])
 }
 
-fn render_mr_list(frame: &mut Frame, area: ratatui::layout::Rect, state: &AppState) {
+fn render_mr_list(frame: &mut Frame, area: ratatui::layout::Rect, state: &mut AppState) {
     let focused = state.focus == FocusedPane::Mrs;
     let items: Vec<ListItem> = state
-        .mr_labels
+        .mrs
         .iter()
-        .enumerate()
-        .map(|(index, label)| {
-            let prefix = if index == state.mr_selected { "> " } else { "  " };
-            ListItem::new(format!("{prefix}{label}"))
-        })
+        .map(|mr| ListItem::new(build_list_line(mr)))
         .collect();
 
-    let list = List::new(items).block(pane_block(
-        Line::from(Span::raw(" [1] MRs ")),
-        focused,
-    ));
-    frame.render_widget(list, area);
+    let highlight_style = if focused {
+        Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+    } else {
+        Style::default().add_modifier(Modifier::DIM | Modifier::BOLD)
+    };
+
+    let list = List::new(items)
+        .block(pane_block(
+            Line::from(Span::raw(" [1] MRs ")),
+            focused,
+        ))
+        .highlight_style(highlight_style)
+        .highlight_symbol("▸ ");
+
+    frame.render_stateful_widget(list, area, &mut state.mr_list_state);
 }
 
 fn render_content_pane(frame: &mut Frame, area: ratatui::layout::Rect, state: &AppState) {
@@ -91,13 +99,8 @@ fn render_content_pane(frame: &mut Frame, area: ratatui::layout::Rect, state: &A
 }
 
 fn render_detail_body(frame: &mut Frame, area: ratatui::layout::Rect, state: &AppState) {
-    let text: Vec<Line> = state
-        .detail_lines
-        .iter()
-        .map(|line| Line::from(line.as_str()))
-        .collect();
-
-    let paragraph = Paragraph::new(text).scroll((state.detail_scroll as u16, 0));
+    let paragraph = Paragraph::new(state.detail_content.clone())
+        .scroll((state.detail_scroll as u16, 0));
     frame.render_widget(paragraph, area);
 }
 

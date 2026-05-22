@@ -1,6 +1,8 @@
 use crossterm::event::KeyCode;
+use ratatui::text::Line;
+use ratatui::widgets::ListState;
 
-use crate::mr::{format_detail_lines, format_list_item, MergeRequest};
+use crate::mr::{build_detail_content, MergeRequest};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusedPane {
@@ -25,29 +27,30 @@ pub struct AppState {
     pub focus: FocusedPane,
     pub content_tab: ContentTab,
     pub mr_selected: usize,
+    pub mr_list_state: ListState,
     pub detail_scroll: usize,
     pub diff_scroll: usize,
     pub project_label: String,
     pub mrs: Vec<MergeRequest>,
-    pub mr_labels: Vec<String>,
-    pub detail_lines: Vec<String>,
+    pub detail_content: Vec<Line<'static>>,
     pub diff_lines: Vec<String>,
 }
 
 impl AppState {
     pub fn new(mrs: Vec<MergeRequest>, project_label: String) -> Self {
-        let mr_labels = mrs.iter().map(format_list_item).collect();
+        let mut mr_list_state = ListState::default();
+        mr_list_state.select(Some(0));
 
         let mut state = Self {
             focus: FocusedPane::Mrs,
             content_tab: ContentTab::Detail,
             mr_selected: 0,
+            mr_list_state,
             detail_scroll: 0,
             diff_scroll: 0,
             project_label,
             mrs,
-            mr_labels,
-            detail_lines: Vec::new(),
+            detail_content: Vec::new(),
             diff_lines: vec![
                 "Diff view coming in a later task.".into(),
                 String::new(),
@@ -67,12 +70,15 @@ impl AppState {
     }
 
     pub fn sync_detail(&mut self) {
-        self.detail_lines = self
+        self.detail_content = self
             .mrs
             .get(self.mr_selected)
-            .map(format_detail_lines)
-            .unwrap_or_else(|| vec!["No merge request selected.".into()]);
+            .map(build_detail_content)
+            .unwrap_or_else(|| {
+                vec![Line::from("No merge request selected.")]
+            });
         self.detail_scroll = 0;
+        self.mr_list_state.select(Some(self.mr_selected));
     }
 
     pub fn handle_key(&mut self, key: KeyCode) -> AppAction {
@@ -104,7 +110,7 @@ impl AppState {
                 }
             }
             FocusedPane::Detail => {
-                let max = self.detail_lines.len().saturating_sub(1);
+                let max = self.detail_content.len().saturating_sub(1);
                 if self.detail_scroll < max {
                     self.detail_scroll += 1;
                 }
@@ -182,10 +188,21 @@ mod tests {
     #[test]
     fn mr_selection_updates_detail() {
         let mut state = AppState::with_test_data();
-        let first_title = state.detail_lines.first().cloned().unwrap();
+        let first_header: String = state.detail_content[0]
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
 
         state.handle_key(KeyCode::Char('j'));
-        assert_ne!(state.detail_lines.first().cloned().unwrap(), first_title);
+        let second_header: String = state.detail_content[0]
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+
+        assert_ne!(first_header, second_header);
+        assert!(second_header.contains("!3307"));
     }
 
     #[test]
