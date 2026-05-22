@@ -4,13 +4,14 @@ mod ui;
 use std::io::{self, stdout};
 use std::time::Duration;
 
+use crossterm::ExecutableCommand;
 use crossterm::event::{self, Event, KeyEventKind};
 use crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+    DisableLineWrap, EnableLineWrap, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
+    enable_raw_mode,
 };
-use crossterm::ExecutableCommand;
-use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
 
 use crate::mr::MergeRequest;
 
@@ -27,12 +28,19 @@ pub fn run(
 
     enable_raw_mode()?;
     stdout().execute(EnterAlternateScreen)?;
+    // Disable terminal-level auto-wrap (DECAWM). ratatui already lays out every cell at an
+    // explicit (x, y); allowing the terminal to auto-wrap at the screen edge caused content from
+    // the right-hand diff pane to spill onto column 0 of the next row (i.e. on top of the MR
+    // list). With wrap off, any character past the screen edge is simply dropped, which is fine
+    // because our diff pane wraps content internally via `wrap_lines_to_width`.
+    stdout().execute(DisableLineWrap)?;
 
     let backend = CrosstermBackend::new(stdout());
     let mut terminal = Terminal::new(backend)?;
     let mut state = AppState::new(mrs, project_label, glab, color_scheme);
     let result = run_loop(&mut terminal, &mut state);
 
+    let _ = stdout().execute(EnableLineWrap);
     disable_raw_mode()?;
     stdout().execute(LeaveAlternateScreen)?;
 
@@ -44,6 +52,11 @@ fn run_loop(
     state: &mut AppState,
 ) -> anyhow::Result<()> {
     loop {
+        if state.take_pending_full_redraw() {
+            // Force a real terminal-level clear (escape sequence) so stale glyphs from the
+            // previous diff content cannot survive a partial-buffer diff.
+            terminal.clear()?;
+        }
         terminal.draw(|frame| ui::draw(frame, state))?;
 
         if event::poll(Duration::from_millis(100))? {

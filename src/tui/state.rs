@@ -7,11 +7,11 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::ListState;
 
 use crate::diff::{
-    build_file_tree, highlight_diff_file, parse_unified_diff, render_diff_file,
-    selectable_file_indices, DiffFile, FileTreeEntry, ParsedDiff,
+    DiffFile, FileTreeEntry, ParsedDiff, build_file_tree, highlight_diff_file, parse_unified_diff,
+    render_diff_file, selectable_file_indices,
 };
 use crate::glab::GlabClient;
-use crate::mr::{build_detail_content, MergeRequest};
+use crate::mr::{MergeRequest, build_detail_content};
 use crate::terminal_theme::TerminalColorScheme;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +73,10 @@ pub struct AppState {
     fetch_rx: Option<Receiver<(u64, Result<ParsedDiff, String>)>>,
     fetch_pending_iid: Option<u64>,
     fetch_count: usize,
+    /// Set when the underlying content changes in a way that risks visual residue
+    /// (MR switch, file switch). Consumed by the run loop to issue a real `terminal.clear()`
+    /// before the next `terminal.draw`.
+    pending_full_redraw: bool,
 }
 
 impl AppState {
@@ -113,6 +117,7 @@ impl AppState {
             fetch_rx: None,
             fetch_pending_iid: None,
             fetch_count: 0,
+            pending_full_redraw: true,
         };
 
         state.sync_detail();
@@ -170,6 +175,11 @@ impl AppState {
         self.detail_scroll = 0;
         self.mr_list_state.select(Some(self.mr_selected));
         self.reset_diff_view();
+        self.pending_full_redraw = true;
+    }
+
+    pub fn take_pending_full_redraw(&mut self) -> bool {
+        std::mem::replace(&mut self.pending_full_redraw, false)
     }
 
     fn reset_diff_view(&mut self) {
@@ -250,9 +260,7 @@ impl AppState {
             let result = glab
                 .fetch_mr_diff(iid)
                 .map_err(|error| error.to_string())
-                .and_then(|raw| {
-                    parse_unified_diff(&raw).map_err(|error| error.to_string())
-                });
+                .and_then(|raw| parse_unified_diff(&raw).map_err(|error| error.to_string()));
             let _ = tx.send((iid, result));
         });
     }
@@ -293,10 +301,8 @@ impl AppState {
                 self.fetch_rx = None;
                 self.fetch_pending_iid = None;
                 if matches!(self.diff_load_state, DiffLoadState::Loading) {
-                    self.diff_load_state =
-                        DiffLoadState::Error("Diff fetch failed.".into());
-                    self.diff_display_lines =
-                        vec![Line::from("Diff fetch failed.")];
+                    self.diff_load_state = DiffLoadState::Error("Diff fetch failed.".into());
+                    self.diff_display_lines = vec![Line::from("Diff fetch failed.")];
                 }
             }
             Err(mpsc::TryRecvError::Empty) => {}
@@ -313,8 +319,7 @@ impl AppState {
         self.diff_scroll = 0;
         self.diff_loaded_iid = Some(iid);
         self.diff_load_state = if parsed.files.is_empty() {
-            self.diff_display_lines =
-                vec![Line::from("No changes in this merge request.")];
+            self.diff_display_lines = vec![Line::from("No changes in this merge request.")];
             DiffLoadState::Error("No changes in this merge request.".into())
         } else {
             DiffLoadState::Loaded
@@ -325,6 +330,10 @@ impl AppState {
     }
 
     fn refresh_diff_display(&mut self) {
+        // Switching the displayed file (or freshly loading one) replaces every line in the diff
+        // pane; flush the terminal once to guarantee no stale glyphs survive in cells the new
+        // content happens not to repaint.
+        self.pending_full_redraw = true;
         let Some(diff) = self.current_diff().cloned() else {
             self.diff_display_lines = vec![Line::from("No diff loaded.")];
             return;
@@ -397,8 +406,7 @@ impl AppState {
             return;
         }
 
-        let row = crate::diff::tree_row_for_file(&self.file_tree, self.file_selected)
-            .unwrap_or(0);
+        let row = crate::diff::tree_row_for_file(&self.file_tree, self.file_selected).unwrap_or(0);
         self.file_tree_state.select(Some(row));
     }
 

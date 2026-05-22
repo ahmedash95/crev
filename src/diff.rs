@@ -3,8 +3,12 @@ use std::path::Path;
 
 use diffy::patch_set::{FileOperation, ParseOptions, PatchKind, PatchSet};
 use diffy::{Hunk, Line as DiffyLine, Patch};
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
+use ratatui::widgets::Widget;
+use unicode_width::UnicodeWidthStr;
 
 use crate::syntax_text::SyntaxText;
 use crate::terminal_theme::TerminalColorScheme;
@@ -58,7 +62,8 @@ pub fn parse_unified_diff(raw: &str) -> anyhow::Result<ParsedDiff> {
     let mut patches = PatchSet::parse(raw, ParseOptions::gitdiff());
 
     while let Some(result) = patches.next() {
-        let file_patch = result.map_err(|error| anyhow::anyhow!("failed to parse diff: {error}"))?;
+        let file_patch =
+            result.map_err(|error| anyhow::anyhow!("failed to parse diff: {error}"))?;
         let operation = file_patch.operation().strip_prefix(1);
         let (path, old_path) = paths_from_operation(&operation);
 
@@ -145,11 +150,7 @@ fn binary_diff_file(path: String, old_path: Option<String>) -> DiffFile {
 }
 
 fn format_hunk_header(hunk: &Hunk<'_, str>) -> String {
-    let mut header = format!(
-        "@@ -{} +{} @@",
-        hunk.old_range(),
-        hunk.new_range()
-    );
+    let mut header = format!("@@ -{} +{} @@", hunk.old_range(), hunk.new_range());
     if let Some(context) = hunk.function_context() {
         header.push(' ');
         header.push_str(context);
@@ -167,13 +168,7 @@ pub fn build_file_tree(files: &[DiffFile]) -> Vec<FileTreeEntry> {
     let mut root: BTreeMap<String, TreeNode> = BTreeMap::new();
 
     for (index, file) in files.iter().enumerate() {
-        insert_path(
-            &mut root,
-            &file.path,
-            index,
-            file.additions,
-            file.deletions,
-        );
+        insert_path(&mut root, &file.path, index, file.additions, file.deletions);
     }
 
     let mut entries = Vec::new();
@@ -237,13 +232,12 @@ fn flatten_tree(nodes: &BTreeMap<String, TreeNode>, depth: usize, out: &mut Vec<
 }
 
 pub fn selectable_file_indices(tree: &[FileTreeEntry]) -> Vec<usize> {
-    tree.iter()
-        .filter_map(|entry| entry.file_index)
-        .collect()
+    tree.iter().filter_map(|entry| entry.file_index).collect()
 }
 
 pub fn tree_row_for_file(tree: &[FileTreeEntry], file_index: usize) -> Option<usize> {
-    tree.iter().position(|entry| entry.file_index == Some(file_index))
+    tree.iter()
+        .position(|entry| entry.file_index == Some(file_index))
 }
 
 pub fn build_highlight_source(file: &DiffFile) -> String {
@@ -320,6 +314,16 @@ pub fn render_diff_file(
     lines
 }
 
+/// Display width of a line as [`Paragraph`] lays it out: per-grapheme widths with embedded `\n`
+/// omitted (see `ratatui::text::Span::styled_graphemes`).
+#[cfg_attr(not(test), allow(dead_code))]
+fn paragraph_line_display_width(line: &Line<'_>) -> usize {
+    line.styled_graphemes(Style::default())
+        .map(|g| g.symbol.width())
+        .sum()
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn extend_line_background(line: Line<'static>, width: u16) -> Line<'static> {
     if width == 0 {
         return line;
@@ -330,18 +334,144 @@ pub fn extend_line_background(line: Line<'static>, width: u16) -> Line<'static> 
         return line;
     };
 
-    let used = line.width();
+    let used = paragraph_line_display_width(&line);
     let pad = (width as usize).saturating_sub(used);
     if pad == 0 {
         return line;
     }
 
     let mut spans = line.spans;
-    spans.push(Span::styled(
-        " ".repeat(pad),
-        Style::default().bg(bg),
-    ));
+    spans.push(Span::styled(" ".repeat(pad), Style::default().bg(bg)));
     Line::from(spans)
+}
+
+/// Custom widget that paints already-wrapped diff lines directly into a `Buffer`. We bypass
+/// `Paragraph` here because:
+///   * we need to apply the addition/deletion background color to the whole row via
+///     `buf.set_style` (so it leaves no trailing space spans that ratatui's diffing can leak), and
+///   * we need a hard, per-cell bounds check so that no grapheme is ever written outside the
+///     target rect, even when the terminal disagrees with `unicode-width`.
+pub struct DiffPane {
+    lines: Vec<Line<'static>>,
+    scroll: usize,
+}
+
+impl DiffPane {
+    pub fn new(lines: Vec<Line<'static>>, scroll: usize) -> Self {
+        Self { lines, scroll }
+    }
+}
+
+impl Widget for DiffPane {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        let max_x = area.left().saturating_add(area.width);
+        let max_y = area.top().saturating_add(area.height);
+
+        for (row_idx, line) in self.lines.iter().skip(self.scroll).enumerate() {
+            let Some(y) = u16::try_from(row_idx)
+                .ok()
+                .and_then(|offset| area.top().checked_add(offset))
+            else {
+                break;
+            };
+            if y >= max_y {
+                break;
+            }
+
+            // Apply the row's background (if any) by styling the whole row rect once, so the
+            // colored bar covers cells the grapheme loop won't write.
+            if let Some(bg) = line.spans.iter().find_map(|span| span.style.bg) {
+                let row_rect = Rect::new(area.left(), y, area.width, 1);
+                buf.set_style(row_rect, Style::default().bg(bg));
+            }
+
+            let mut x = area.left();
+            for grapheme in line.styled_graphemes(Style::default()) {
+                let w = grapheme.symbol.width() as u16;
+                if w == 0 {
+                    continue;
+                }
+                if x.checked_add(w).is_none_or(|next| next > max_x) {
+                    break;
+                }
+                if let Some(cell) = buf.cell_mut((x, y)) {
+                    cell.set_symbol(grapheme.symbol).set_style(grapheme.style);
+                }
+                x += w;
+            }
+        }
+    }
+}
+
+/// Hard-wrap each [`Line`] into a sequence of sub-lines that are guaranteed to be at most `width`
+/// display columns wide. Ratatui's built-in [`Wrap`] is word-based and can leave very long code
+/// tokens (URLs, JSON blobs, minified output) wider than the rect, which then bleeds past the diff
+/// pane and into other parts of the TUI. Wrapping ourselves keeps every produced row strictly
+/// within the diff pane.
+///
+/// `\n` and zero-width graphemes are dropped to match [`Paragraph`] rendering semantics.
+pub fn wrap_lines_to_width(lines: Vec<Line<'static>>, width: u16) -> Vec<Line<'static>> {
+    if width == 0 {
+        return lines;
+    }
+    lines
+        .into_iter()
+        .flat_map(|line| wrap_line_to_width(line, width))
+        .collect()
+}
+
+fn wrap_line_to_width(line: Line<'static>, width: u16) -> Vec<Line<'static>> {
+    let max = width as usize;
+    let mut result: Vec<Line<'static>> = Vec::new();
+    let mut current_spans: Vec<Span<'static>> = Vec::new();
+    let mut current_width: usize = 0;
+    let mut buf = String::new();
+    let mut buf_width: usize = 0;
+    let mut buf_style: Style = Style::default();
+    let mut buf_active = false;
+
+    for grapheme in line.styled_graphemes(Style::default()) {
+        let gw = grapheme.symbol.width();
+        if gw == 0 {
+            // Match Paragraph's rendering, which never emits zero-width graphemes.
+            continue;
+        }
+
+        if buf_active && grapheme.style != buf_style {
+            current_spans.push(Span::styled(std::mem::take(&mut buf), buf_style));
+            current_width += buf_width;
+            buf_width = 0;
+            buf_active = false;
+        }
+
+        if current_width + buf_width + gw > max {
+            if !buf.is_empty() {
+                current_spans.push(Span::styled(std::mem::take(&mut buf), buf_style));
+                buf_width = 0;
+                buf_active = false;
+            }
+            result.push(Line::from(std::mem::take(&mut current_spans)));
+            current_width = 0;
+        }
+
+        if !buf_active {
+            buf_style = grapheme.style;
+            buf_active = true;
+        }
+        buf.push_str(grapheme.symbol);
+        buf_width += gw;
+    }
+
+    if buf_active && !buf.is_empty() {
+        current_spans.push(Span::styled(buf, buf_style));
+    }
+    if !current_spans.is_empty() || result.is_empty() {
+        result.push(Line::from(current_spans));
+    }
+    result
 }
 
 fn header_line(text: &str) -> Line<'static> {
@@ -480,8 +610,14 @@ mod tests {
         let diff = fixture_diff();
         let tree = build_file_tree(&diff.files);
 
-        assert!(tree.iter().any(|entry| entry.is_dir && entry.label == "src/"));
-        assert!(tree.iter().any(|entry| entry.is_dir && entry.label == "tui/"));
+        assert!(
+            tree.iter()
+                .any(|entry| entry.is_dir && entry.label == "src/")
+        );
+        assert!(
+            tree.iter()
+                .any(|entry| entry.is_dir && entry.label == "tui/")
+        );
         assert!(tree.iter().any(|entry| entry.file_index == Some(0)));
         assert!(tree.iter().any(|entry| entry.file_index == Some(1)));
 
@@ -489,10 +625,7 @@ mod tests {
             .iter()
             .position(|entry| entry.file_index == Some(1))
             .unwrap();
-        let src_pos = tree
-            .iter()
-            .position(|entry| entry.label == "src/")
-            .unwrap();
+        let src_pos = tree.iter().position(|entry| entry.label == "src/").unwrap();
         assert!(readme_pos < src_pos);
     }
 
@@ -513,12 +646,11 @@ mod tests {
         let highlighted = lines
             .iter()
             .find(|line| {
-                line.spans.first().is_some_and(|span| span.content.starts_with('+'))
+                line.spans
+                    .first()
+                    .is_some_and(|span| span.content.starts_with('+'))
                     && line.spans.len() > 2
-                    && line
-                        .spans
-                        .iter()
-                        .any(|span| span.content.contains("Style"))
+                    && line.spans.iter().any(|span| span.content.contains("Style"))
             })
             .expect("expected a highlighted addition line");
 
@@ -538,7 +670,11 @@ mod tests {
         let lines = render_diff_file(&diff.files[0], None, TerminalColorScheme::Dark);
         let deletion = lines
             .iter()
-            .find(|line| line.spans.first().is_some_and(|span| span.content.starts_with('-')))
+            .find(|line| {
+                line.spans
+                    .first()
+                    .is_some_and(|span| span.content.starts_with('-'))
+            })
             .expect("expected a deletion line");
 
         assert!(
@@ -560,11 +696,101 @@ mod tests {
         ));
         let extended = extend_line_background(line, 20);
         assert!(extended.width() >= 20);
-        assert!(
-            extended
-                .spans
-                .last()
-                .is_some_and(|span| span.style.bg == Some(TerminalColorScheme::Dark.diff_addition_bg()))
+        assert!(extended.spans.last().is_some_and(
+            |span| span.style.bg == Some(TerminalColorScheme::Dark.diff_addition_bg())
+        ));
+        assert_eq!(
+            super::paragraph_line_display_width(&extended),
+            20,
+            "padding must match Paragraph's grapheme width accounting"
         );
+    }
+
+    #[test]
+    fn highlighted_diff_lines_match_span_and_grapheme_width() {
+        let diff = fixture_diff();
+        let file = &diff.files[0];
+        let syntax = highlight_diff_file(file, TerminalColorScheme::Dark).unwrap();
+        let lines = render_diff_file(file, Some(&syntax), TerminalColorScheme::Dark);
+
+        for line in lines {
+            if !line
+                .spans
+                .first()
+                .is_some_and(|s| matches!(s.content.chars().next(), Some('-' | '+')))
+            {
+                continue;
+            }
+
+            let span_sum: usize = line.spans.iter().map(|span| span.width()).sum();
+            let paragraph_width = super::paragraph_line_display_width(&line);
+
+            assert_eq!(
+                span_sum, paragraph_width,
+                "syntax spans should not include width that Paragraph ignores (e.g. trailing \\n)"
+            );
+        }
+    }
+
+    #[test]
+    fn wrap_lines_to_width_never_exceeds_target() {
+        let long = "x".repeat(250);
+        let lines = vec![
+            Line::from(Span::styled(
+                long,
+                Style::default().bg(TerminalColorScheme::Dark.diff_addition_bg()),
+            )),
+            Line::from("short"),
+        ];
+
+        let wrapped = wrap_lines_to_width(lines, 40);
+
+        for line in &wrapped {
+            assert!(
+                super::paragraph_line_display_width(line) <= 40,
+                "wrapped row must fit within target width"
+            );
+        }
+    }
+
+    #[test]
+    fn wrap_lines_preserves_styles_across_breaks() {
+        let style_a = Style::default().fg(Color::Green);
+        let style_b = Style::default().fg(Color::Red);
+        let line = Line::from(vec![
+            Span::styled("a".repeat(30), style_a),
+            Span::styled("b".repeat(30), style_b),
+        ]);
+
+        let wrapped = wrap_lines_to_width(vec![line], 25);
+
+        assert!(wrapped.len() >= 3, "long line should produce multiple rows");
+        for row in &wrapped {
+            assert!(super::paragraph_line_display_width(row) <= 25);
+        }
+        // Every wrapped row should only contain spans whose style is one of the two originals.
+        for row in &wrapped {
+            for span in &row.spans {
+                assert!(
+                    span.style == style_a || span.style == style_b,
+                    "span styles must survive wrapping"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wrap_then_pad_keeps_background_full_width() {
+        let bg = TerminalColorScheme::Dark.diff_addition_bg();
+        let line = Line::from(vec![
+            Span::styled("+", Style::default().fg(Color::Green).bg(bg)),
+            Span::styled("x".repeat(120), Style::default().bg(bg)),
+        ]);
+
+        let wrapped = wrap_lines_to_width(vec![line], 40);
+        for row in wrapped {
+            let padded = extend_line_background(row, 40);
+            assert_eq!(super::paragraph_line_display_width(&padded), 40);
+        }
     }
 }

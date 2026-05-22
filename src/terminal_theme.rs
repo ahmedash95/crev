@@ -110,13 +110,13 @@ mod tests {
     fn parses_env_override_values() {
         assert_eq!(
             TerminalColorScheme::from_env(),
-            env::var("CREV_COLOR_SCHEME")
-                .ok()
-                .and_then(|value| match value.to_ascii_lowercase().as_str() {
+            env::var("CREV_COLOR_SCHEME").ok().and_then(|value| {
+                match value.to_ascii_lowercase().as_str() {
                     "light" => Some(TerminalColorScheme::Light),
                     "dark" => Some(TerminalColorScheme::Dark),
                     _ => None,
-                })
+                }
+            })
         );
     }
 }

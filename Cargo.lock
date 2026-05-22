@@ -130,6 +130,7 @@ dependencies = [
  "syntect",
  "syntect-tui",
  "terminal-light",
+ "unicode-width 0.2.0",
 ]
 
 [[package]]

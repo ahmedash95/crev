@@ -1,7 +1,7 @@
 use std::process::Command;
 
 use crate::config::ProjectTarget;
-use crate::mr::{parse_mr_list, MergeRequest};
+use crate::mr::{MergeRequest, parse_mr_list};
 
 #[derive(Debug, Clone)]
 pub struct GlabClient {
@@ -42,13 +42,7 @@ impl GlabClient {
 
     pub fn fetch_mr_diff(&self, iid: u64) -> anyhow::Result<String> {
         let mut command = Command::new("glab");
-        command.args([
-            "mr",
-            "diff",
-            &iid.to_string(),
-            "--color=never",
-            "--raw",
-        ]);
+        command.args(["mr", "diff", &iid.to_string(), "--color=never", "--raw"]);
 
         match &self.target {
             ProjectTarget::CurrentDir => {}

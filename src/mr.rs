@@ -66,10 +66,7 @@ pub fn build_detail_content(mr: &MergeRequest) -> Vec<Line<'static>> {
     if !mr.labels.is_empty() {
         lines.push(Line::from(vec![
             Span::styled("Labels: ", Style::default().fg(Color::DarkGray)),
-            Span::styled(
-                mr.labels.join(", "),
-                Style::default().fg(Color::Magenta),
-            ),
+            Span::styled(mr.labels.join(", "), Style::default().fg(Color::Magenta)),
         ]));
     }
 
@@ -171,7 +168,10 @@ fn draft_tag() -> Span<'static> {
 }
 
 fn tag_style(bg: Color) -> Style {
-    Style::default().fg(Color::Black).bg(bg).add_modifier(Modifier::BOLD)
+    Style::default()
+        .fg(Color::Black)
+        .bg(bg)
+        .add_modifier(Modifier::BOLD)
 }
 
 fn merge_status_line(mr: &MergeRequest) -> Line<'static> {

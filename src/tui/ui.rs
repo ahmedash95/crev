@@ -1,18 +1,21 @@
 use ratatui::{
+    Frame,
     layout::{Constraint, Direction, Layout},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, List, ListItem, Paragraph},
-    Frame,
+    widgets::{Block, Borders, Clear, List, ListItem, Paragraph},
 };
 
-use crate::diff::{build_tree_line, extend_line_background};
+use crate::diff::{DiffPane, build_tree_line, wrap_lines_to_width};
 use crate::mr::build_list_line;
 
 use super::state::{AppState, ContentTab, DiffLoadState, DiffSubFocus, FocusedPane};
 
 pub fn draw(frame: &mut Frame, state: &mut AppState) {
     let area = frame.area();
+    // Reset every cell to defaults so styled diff cells from prior frames cannot ghost into
+    // neighbouring panes (MR list / Files tree).
+    frame.render_widget(Clear, area);
     let [body, status] = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(5), Constraint::Length(1)])
@@ -23,14 +26,19 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
         .constraints([Constraint::Percentage(25), Constraint::Min(20)])
         .areas(body);
 
-    render_mr_list(frame, sidebar, state);
+    // Content first, then the MR list on the left. Styled diff lines (wide chars / padding) can
+    // occasionally touch buffer cells outside the diff pane; redrawing the sidebar last keeps the
+    // MR list authoritative for its rectangle.
     render_content_pane(frame, content, state);
+    render_mr_list(frame, sidebar, state);
     render_status_bar(frame, status, state);
 }
 
 fn pane_block<'a>(title: Line<'a>, focused: bool) -> Block<'a> {
     let border_style = if focused {
-        Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(Color::DarkGray)
     };
@@ -43,7 +51,9 @@ fn pane_block<'a>(title: Line<'a>, focused: bool) -> Block<'a> {
 
 fn content_tab_title(state: &AppState) -> Line<'static> {
     let inactive = Style::default().fg(Color::DarkGray);
-    let active = Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD);
+    let active = Style::default()
+        .fg(Color::Cyan)
+        .add_modifier(Modifier::BOLD);
     let divider = Style::default().fg(Color::DarkGray);
 
     let (detail_style, diff_style) = match state.content_tab {
@@ -60,7 +70,9 @@ fn content_tab_title(state: &AppState) -> Line<'static> {
 
 fn diff_subpane_title(label: &str, number: char, active: bool) -> Line<'static> {
     let style = if active {
-        Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(Color::DarkGray)
     };
@@ -83,10 +95,7 @@ fn render_mr_list(frame: &mut Frame, area: ratatui::layout::Rect, state: &mut Ap
     };
 
     let list = List::new(items)
-        .block(pane_block(
-            Line::from(Span::raw(" [1] MRs ")),
-            focused,
-        ))
+        .block(pane_block(Line::from(Span::raw(" [1] MRs ")), focused))
         .highlight_style(highlight_style)
         .highlight_symbol("▸ ");
 
@@ -94,10 +103,7 @@ fn render_mr_list(frame: &mut Frame, area: ratatui::layout::Rect, state: &mut Ap
 }
 
 fn render_content_pane(frame: &mut Frame, area: ratatui::layout::Rect, state: &mut AppState) {
-    let focused = matches!(
-        state.focus,
-        FocusedPane::Detail | FocusedPane::Diff
-    );
+    let focused = matches!(state.focus, FocusedPane::Detail | FocusedPane::Diff);
 
     let block = pane_block(content_tab_title(state), focused);
     let inner = block.inner(area);
@@ -110,16 +116,16 @@ fn render_content_pane(frame: &mut Frame, area: ratatui::layout::Rect, state: &m
 }
 
 fn render_detail_body(frame: &mut Frame, area: ratatui::layout::Rect, state: &AppState) {
-    let paragraph = Paragraph::new(state.detail_content.clone())
-        .scroll((state.detail_scroll as u16, 0));
+    let paragraph =
+        Paragraph::new(state.detail_content.clone()).scroll((state.detail_scroll as u16, 0));
     frame.render_widget(paragraph, area);
 }
 
 fn render_diff_body(frame: &mut Frame, area: ratatui::layout::Rect, state: &mut AppState) {
-    let tree_focused = state.focus == FocusedPane::Diff
-        && state.diff_subfocus == DiffSubFocus::FileTree;
-    let hunks_focused = state.focus == FocusedPane::Diff
-        && state.diff_subfocus == DiffSubFocus::Hunks;
+    let tree_focused =
+        state.focus == FocusedPane::Diff && state.diff_subfocus == DiffSubFocus::FileTree;
+    let hunks_focused =
+        state.focus == FocusedPane::Diff && state.diff_subfocus == DiffSubFocus::Hunks;
 
     let [tree_area, hunk_area] = Layout::default()
         .direction(Direction::Horizontal)
@@ -140,22 +146,19 @@ fn render_diff_body(frame: &mut Frame, area: ratatui::layout::Rect, state: &mut 
         .highlight_style(state.color_scheme.list_selection_style(tree_focused))
         .highlight_symbol("▸ ");
 
-    frame.render_stateful_widget(tree, tree_area, &mut state.file_tree_state);
-
     let mut diff_title = diff_subpane_title("Diff", '5', hunks_focused);
     if state.is_diff_loading() {
         diff_title = Line::from(vec![
             Span::styled(" [5] Diff ", {
                 if hunks_focused {
-                    Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD)
                 } else {
                     Style::default().fg(Color::DarkGray)
                 }
             }),
-            Span::styled(
-                "(loading…)",
-                Style::default().fg(Color::Cyan),
-            ),
+            Span::styled("(loading…)", Style::default().fg(Color::Cyan)),
         ]);
     }
 
@@ -166,16 +169,16 @@ fn render_diff_body(frame: &mut Frame, area: ratatui::layout::Rect, state: &mut 
     };
     let hunk_block = pane_block(diff_title, hunks_focused);
     let hunk_inner = hunk_block.inner(hunk_area);
-    frame.render_widget(hunk_block, hunk_area);
     let hunk_width = hunk_inner.width;
-    let padded_lines: Vec<_> = hunk_lines
-        .into_iter()
-        .map(|line| extend_line_background(line, hunk_width))
-        .collect();
-    frame.render_widget(
-        Paragraph::new(padded_lines).scroll((state.diff_scroll as u16, 0)),
-        hunk_inner,
-    );
+    let wrapped_lines = wrap_lines_to_width(hunk_lines, hunk_width);
+
+    // Paint the block (border + title) first into a clean rect; DiffPane is bounds-checked to
+    // hunk_inner so it can never touch the border cells. This keeps the right/top/bottom borders
+    // intact regardless of the diff content's last-column rendering.
+    frame.render_widget(hunk_block, hunk_area);
+    frame.render_widget(DiffPane::new(wrapped_lines, state.diff_scroll), hunk_inner);
+
+    frame.render_stateful_widget(tree, tree_area, &mut state.file_tree_state);
 }
 
 fn render_status_bar(frame: &mut Frame, area: ratatui::layout::Rect, state: &AppState) {
@@ -200,7 +203,10 @@ fn render_status_bar(frame: &mut Frame, area: ratatui::layout::Rect, state: &App
 
     let line = Line::from(vec![
         Span::raw("Project: "),
-        Span::styled(&state.project_label, Style::default().add_modifier(Modifier::BOLD)),
+        Span::styled(
+            &state.project_label,
+            Style::default().add_modifier(Modifier::BOLD),
+        ),
         Span::raw("  │  Focus: "),
         Span::styled(focus_label, Style::default().add_modifier(Modifier::BOLD)),
         Span::raw("  │  1 MRs  2 Detail  3 Diff"),

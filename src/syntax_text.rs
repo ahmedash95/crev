@@ -69,6 +69,9 @@ impl SyntaxText {
             let highlighted = highlighter.highlight_line(line, syntax_set())?;
             let mut spans = Vec::new();
             for (style, text) in highlighted {
+                // `LinesWithEndings` keeps `\n` on the last token; Ratatui omits `\n` graphemes when
+                // measuring/rendering, so strip them here to match `Paragraph` width accounting.
+                let text = text.trim_end_matches(['\r', '\n']);
                 if text.is_empty() {
                     continue;
                 }
@@ -78,10 +81,13 @@ impl SyntaxText {
                 ));
             }
             if spans.is_empty() && !line.is_empty() {
-                spans.push(Span::styled(
-                    line.to_string(),
-                    Style::default().fg(scheme.default_text_color()),
-                ));
+                let line_text = line.trim_end_matches(['\r', '\n']);
+                if !line_text.is_empty() {
+                    spans.push(Span::styled(
+                        line_text.to_string(),
+                        Style::default().fg(scheme.default_text_color()),
+                    ));
+                }
             }
             lines.push(Line::from(spans));
         }
@@ -110,15 +116,7 @@ fn highlight_preamble(file_path: &Path) -> Option<&'static str> {
 
 fn is_php_path(file_path: &Path) -> bool {
     let path = file_path.to_string_lossy().to_ascii_lowercase();
-    const PHP_SUFFIXES: [&str; 7] = [
-        ".php",
-        ".phtml",
-        ".php3",
-        ".php4",
-        ".php5",
-        ".phps",
-        ".ctp",
-    ];
+    const PHP_SUFFIXES: [&str; 7] = [".php", ".phtml", ".php3", ".php4", ".php5", ".phps", ".ctp"];
     PHP_SUFFIXES.iter().any(|suffix| path.ends_with(suffix))
 }
 
@@ -204,14 +202,30 @@ mod tests {
     }
 
     #[test]
-    fn highlights_php_without_opening_tag_in_diff() {
-        let source = "$name = 'world';\necho $name;";
+    fn spans_omit_trailing_line_endings_from_syntect_tokens() {
         let syntax = SyntaxText::highlight(
-            source,
-            Path::new("src/User.php"),
+            "fn x() {}\nlet y = 1;",
+            Path::new("a.rs"),
             TerminalColorScheme::Dark,
         )
         .unwrap();
+        for line in &syntax.lines {
+            for span in &line.spans {
+                assert!(
+                    !span.content.ends_with('\n') && !span.content.ends_with('\r'),
+                    "line-ending graphemes skew Paragraph width versus Span::width: {:?}",
+                    span.content
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn highlights_php_without_opening_tag_in_diff() {
+        let source = "$name = 'world';\necho $name;";
+        let syntax =
+            SyntaxText::highlight(source, Path::new("src/User.php"), TerminalColorScheme::Dark)
+                .unwrap();
         let line = syntax.line(0).unwrap();
         assert!(
             line.spans.len() > 1,
@@ -223,12 +237,9 @@ mod tests {
     #[test]
     fn php_preamble_is_not_mapped_to_diff_lines() {
         let source = "return $value;";
-        let syntax = SyntaxText::highlight(
-            source,
-            Path::new("helpers.php"),
-            TerminalColorScheme::Dark,
-        )
-        .unwrap();
+        let syntax =
+            SyntaxText::highlight(source, Path::new("helpers.php"), TerminalColorScheme::Dark)
+                .unwrap();
         let line = syntax.line(0).unwrap();
         let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(text.contains("return"));
@@ -239,16 +250,15 @@ mod tests {
     fn uses_distinct_indexed_colors_for_rust_tokens() {
         let source = "let count = 42;\nconst NAME: &str = \"hi\";";
         let syntax =
-            SyntaxText::highlight(source, Path::new("main.rs"), TerminalColorScheme::Dark)
-                .unwrap();
+            SyntaxText::highlight(source, Path::new("main.rs"), TerminalColorScheme::Dark).unwrap();
         let line = syntax.line(0).unwrap();
-        let colors: Vec<Color> = line
-            .spans
-            .iter()
-            .filter_map(|span| span.style.fg)
-            .collect();
+        let colors: Vec<Color> = line.spans.iter().filter_map(|span| span.style.fg).collect();
         assert!(colors.len() > 1);
-        assert!(colors.iter().any(|color| matches!(color, Color::Indexed(_))));
+        assert!(
+            colors
+                .iter()
+                .any(|color| matches!(color, Color::Indexed(_)))
+        );
         assert!(colors.windows(2).any(|pair| pair[0] != pair[1]));
     }
 
@@ -289,8 +299,20 @@ mod tests {
             SyntaxText::highlight(source, Path::new("main.rs"), TerminalColorScheme::Dark).unwrap();
         let light = SyntaxText::highlight(source, Path::new("main.rs"), TerminalColorScheme::Light)
             .unwrap();
-        let dark_colors: Vec<Color> = dark.line(0).unwrap().spans.iter().filter_map(|s| s.style.fg).collect();
-        let light_colors: Vec<Color> = light.line(0).unwrap().spans.iter().filter_map(|s| s.style.fg).collect();
+        let dark_colors: Vec<Color> = dark
+            .line(0)
+            .unwrap()
+            .spans
+            .iter()
+            .filter_map(|s| s.style.fg)
+            .collect();
+        let light_colors: Vec<Color> = light
+            .line(0)
+            .unwrap()
+            .spans
+            .iter()
+            .filter_map(|s| s.style.fg)
+            .collect();
         assert_ne!(dark_colors, light_colors);
     }
 }

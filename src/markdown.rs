@@ -56,15 +56,15 @@ impl MarkdownRenderer {
                 self.styles.push(Self::heading_style(level as u8));
             }
             Tag::Paragraph => self.flush_line(),
-            Tag::Strong => self.styles.push(
-                self.current_style().add_modifier(Modifier::BOLD),
-            ),
-            Tag::Emphasis => self.styles.push(
-                self.current_style().add_modifier(Modifier::ITALIC),
-            ),
-            Tag::Strikethrough => self.styles.push(
-                self.current_style().add_modifier(Modifier::CROSSED_OUT),
-            ),
+            Tag::Strong => self
+                .styles
+                .push(self.current_style().add_modifier(Modifier::BOLD)),
+            Tag::Emphasis => self
+                .styles
+                .push(self.current_style().add_modifier(Modifier::ITALIC)),
+            Tag::Strikethrough => self
+                .styles
+                .push(self.current_style().add_modifier(Modifier::CROSSED_OUT)),
             Tag::Link { .. } => {
                 self.styles.push(
                     Style::default()
@@ -79,10 +79,7 @@ impl MarkdownRenderer {
             Tag::Item => {
                 self.flush_line();
                 let indent = "  ".repeat(self.list_depth.saturating_sub(1));
-                self.push_span(
-                    format!("{indent}• "),
-                    Style::default().fg(Color::Yellow),
-                );
+                self.push_span(format!("{indent}• "), Style::default().fg(Color::Yellow));
             }
             Tag::CodeBlock(_) => {
                 self.flush_line();
@@ -156,7 +153,8 @@ impl MarkdownRenderer {
             return;
         }
 
-        self.lines.push(Line::from(std::mem::take(&mut self.current)));
+        self.lines
+            .push(Line::from(std::mem::take(&mut self.current)));
     }
 
     fn current_style(&self) -> Style {
@@ -170,9 +168,7 @@ impl MarkdownRenderer {
             _ => Color::Green,
         };
 
-        Style::default()
-            .fg(color)
-            .add_modifier(Modifier::BOLD)
+        Style::default().fg(color).add_modifier(Modifier::BOLD)
     }
 
     fn code_style() -> Style {

@@ -94,8 +94,7 @@ impl Config {
 
         let target = match project_path {
             None => ProjectTarget::CurrentDir,
-            Some(path) => ProjectTarget::parse(&path)
-                .map_err(|error| error.to_string())?,
+            Some(path) => ProjectTarget::parse(&path).map_err(|error| error.to_string())?,
         };
 
         Ok(Self { target })
