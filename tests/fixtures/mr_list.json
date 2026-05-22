@@ -1,0 +1,40 @@
+[
+  {
+    "iid": 3310,
+    "title": "docs: improve help text for glab cluster commands",
+    "state": "opened",
+    "draft": false,
+    "description": "## Description\n\nImproves the help text across all glab cluster commands.",
+    "author": {
+      "username": "brendan777",
+      "name": "Brendan Lynch"
+    },
+    "labels": ["documentation", "cli"],
+    "source_branch": "8263-improve-glab-cluster-command-docs",
+    "target_branch": "main",
+    "web_url": "https://gitlab.com/gitlab-org/cli/-/merge_requests/3310",
+    "detailed_merge_status": "not_approved",
+    "references": {
+      "short": "!3310"
+    }
+  },
+  {
+    "iid": 3307,
+    "title": "docs: improve glab ci command docs 2",
+    "state": "opened",
+    "draft": true,
+    "description": "## Description\n\nPipeline command documentation improvements.",
+    "author": {
+      "username": "brendan777",
+      "name": "Brendan Lynch"
+    },
+    "labels": ["documentation"],
+    "source_branch": "8263-improve-glab-cli-command-docs-2",
+    "target_branch": "main",
+    "web_url": "https://gitlab.com/gitlab-org/cli/-/merge_requests/3307",
+    "detailed_merge_status": "not_approved",
+    "references": {
+      "short": "!3307"
+    }
+  }
+]

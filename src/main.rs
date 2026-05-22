@@ -1,5 +1,10 @@
 mod app;
+mod config;
+mod glab;
+mod mr;
 mod tui;
+
+use config::Config;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -9,7 +14,15 @@ fn main() {
         return;
     }
 
-    if let Err(error) = app::run() {
+    let config = match Config::from_args(args) {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("error: {error}");
+            std::process::exit(1);
+        }
+    };
+
+    if let Err(error) = app::run(config) {
         eprintln!("error: {error:#}");
         std::process::exit(1);
     }

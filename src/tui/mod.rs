@@ -12,15 +12,17 @@ use crossterm::ExecutableCommand;
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 
+use crate::mr::MergeRequest;
+
 use state::{AppAction, AppState};
 
-pub fn run() -> anyhow::Result<()> {
+pub fn run(mrs: Vec<MergeRequest>, project_label: String) -> anyhow::Result<()> {
     enable_raw_mode()?;
     stdout().execute(EnterAlternateScreen)?;
 
     let backend = CrosstermBackend::new(stdout());
     let mut terminal = Terminal::new(backend)?;
-    let mut state = AppState::new();
+    let mut state = AppState::new(mrs, project_label);
     let result = run_loop(&mut terminal, &mut state);
 
     disable_raw_mode()?;

@@ -58,12 +58,12 @@ fn content_tab_title(state: &AppState) -> Line<'static> {
 fn render_mr_list(frame: &mut Frame, area: ratatui::layout::Rect, state: &AppState) {
     let focused = state.focus == FocusedPane::Mrs;
     let items: Vec<ListItem> = state
-        .mrs
+        .mr_labels
         .iter()
         .enumerate()
-        .map(|(index, mr)| {
+        .map(|(index, label)| {
             let prefix = if index == state.mr_selected { "> " } else { "  " };
-            ListItem::new(format!("{prefix}{mr}"))
+            ListItem::new(format!("{prefix}{label}"))
         })
         .collect();
 
@@ -128,10 +128,11 @@ fn render_status_bar(frame: &mut Frame, area: ratatui::layout::Rect, state: &App
     };
 
     let line = Line::from(vec![
-        Span::raw("Focus: "),
+        Span::raw("Project: "),
+        Span::styled(&state.project_label, Style::default().add_modifier(Modifier::BOLD)),
+        Span::raw("  │  Focus: "),
         Span::styled(focus_label, Style::default().add_modifier(Modifier::BOLD)),
-        Span::raw("  │  "),
-        Span::raw("1 MRs  2 Detail  3 Diff  │  j/k move  │  q quit"),
+        Span::raw("  │  1 MRs  2 Detail  3 Diff  │  j/k move  │  q quit"),
     ]);
 
     frame.render_widget(Paragraph::new(line), area);
